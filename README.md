@@ -56,6 +56,10 @@ Windows starts in **Suggest** mode. **Auto** is opt-in for a saved profile, and 
 - On-demand bandwidth tests use Cloudflare’s speed test endpoints. Release checks use GitHub.
 - Location permission lets the operating system disclose Wi-Fi identifiers to NetPilot. On recent Windows builds, the relevant setting is **Settings → Privacy & security → Location**. [Microsoft Wi-Fi permissions](https://learn.microsoft.com/windows/win32/nativewifi/wi-fi-access-location-changes) · [Apple CoreWLAN](https://developer.apple.com/documentation/corewlan)
 
+## Windows footprint
+
+On one Windows 11 Pro test machine (build 26300), the x64 release build used **3.70–3.83 MiB of private memory** and **20.75–20.86 MiB of working set** with the dashboard open in Watch mode. Figures cover ten one-second samples with the app idle and no speed test. The local portable executable was **649 KiB**. Resource use can vary across systems and while testing a connection.
+
 ## Build and test
 
 Use stable Rust and the native build tools for the host OS. For Windows, install the MSVC toolchain and Windows SDK. For macOS, install Xcode Command Line Tools.
