@@ -6,7 +6,6 @@ compile_error!("NetPilot supports Windows and macOS.");
 mod diagnose;
 mod engine;
 mod i18n;
-#[cfg(any(windows, test))]
 mod ie;
 mod model;
 mod pilot;
