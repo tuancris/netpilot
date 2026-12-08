@@ -67,3 +67,5 @@ Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM netpilot.exe"; Flags: runhid
 
 [Run]
 Filename: "{app}\netpilot.exe"; WorkingDir: "{app}"; Description: "{cm:LaunchProgram,NetPilot}"; Flags: postinstall nowait skipifsilent
+; Relaunch after a silent in-app update.
+Filename: "{app}\netpilot.exe"; WorkingDir: "{app}"; Flags: nowait; Check: WizardSilent

@@ -31,35 +31,73 @@ def capsule(x, y, ax, ay, bx, by, r):
     return math.hypot(px - dx * h, py - dy * h) - r
 
 
-def sparkle(x, y, cx, cy, r):
-    u, v = abs(x - cx) / r, abs(y - cy) / r
-    return math.sqrt(u) + math.sqrt(v) - 1.0
+def circle(x, y, cx, cy, r):
+    return math.hypot(x - cx, y - cy) - r
 
 
-STREAKS = [
-    (0.25, 0.40, 0.60, 0.40, 0.048, 1.00),
-    (0.19, 0.53, 0.70, 0.53, 0.048, 1.00),
-    (0.31, 0.66, 0.55, 0.66, 0.048, 0.78),
-]
+def arc(x, y, cx, cy, radius, half_width, spread):
+    """Stroke of a circular arc opening upwards, +-spread radians, round caps."""
+    dx, dy = x - cx, cy - y
+    angle = math.atan2(dx, dy)  # 0 = straight up
+    if abs(angle) <= spread:
+        return abs(math.hypot(dx, dy) - radius) - half_width
+    s = spread if angle > 0 else -spread
+    ex, ey = cx + radius * math.sin(s), cy - radius * math.cos(s)
+    return math.hypot(x - ex, y - ey) - half_width
+
+
+def needle(x, y, cx, cy, angle, length, base, tip):
+    """Tapered needle from (cx, cy) pointing at `angle` (0 = up, clockwise)."""
+    ux, uy = math.sin(angle), -math.cos(angle)
+    px, py = x - cx, y - cy
+    along = px * ux + py * uy
+    across = abs(-px * uy + py * ux)
+    t = max(0.0, min(1.0, along / length))
+    width = lerp(base, tip, t)
+    if along < 0:
+        return math.hypot(px, py) - base
+    if along > length:
+        return math.hypot(px - ux * length, py - uy * length) - tip
+    return across - width
+
+
+CX, CY = 0.5, 0.69
+SPREAD = math.radians(47)
+ARCS = [(0.165, 1.0), (0.285, 0.9), (0.405, 0.62)]
+ANGLE = math.radians(42)
 
 
 def shade(x, y):
-    """Return premultiplied-free RGBA in 0..1 for a point in the unit square."""
-    bg = rounded_rect(x, y, 0.07, 0.19)
+    """Return RGBA in 0..1 for a point in the unit square."""
+    bg = rounded_rect(x, y, 0.055, 0.215)
     if bg > 0:
         return (0.0, 0.0, 0.0, 0.0)
-    t = max(0.0, min(1.0, (x * 0.55 + y * 0.45 - 0.1) / 0.85))
-    r = lerp(0.97, 0.66, t)
-    g = lerp(0.48, 0.20, t)
-    b = lerp(0.23, 0.06, t)
-    # soft top highlight
-    hl = max(0.0, 0.18 - y * 0.35)
-    r, g, b = min(1, r + hl), min(1, g + hl), min(1, b + hl)
-    for ax, ay, bx, by, rad, alpha in STREAKS:
-        if capsule(x, y, ax, ay, bx, by, rad) <= 0:
-            r, g, b = lerp(r, 1, alpha), lerp(g, 0.98, alpha), lerp(b, 0.96, alpha)
-    if sparkle(x, y, 0.745, 0.285, 0.13) <= 0 or sparkle(x, y, 0.80, 0.70, 0.06) <= 0:
-        r, g, b = 1.0, 0.97, 0.90
+    # indigo -> blue -> cyan diagonal gradient
+    t = max(0.0, min(1.0, (x * 0.6 + y * 0.4 - 0.05) / 0.9))
+    if t < 0.5:
+        k = t / 0.5
+        r, g, b = lerp(0.39, 0.15, k), lerp(0.30, 0.44, k), lerp(0.95, 0.96, k)
+    else:
+        k = (t - 0.5) / 0.5
+        r, g, b = lerp(0.15, 0.02, k), lerp(0.44, 0.75, k), lerp(0.96, 0.85, k)
+    # soft glow behind the gauge and a top sheen
+    glow = max(0.0, 0.22 - circle(x, y, CX, CY, 0.0) * 0.45)
+    sheen = max(0.0, 0.12 - y * 0.25)
+    r, g, b = min(1, r + glow * 0.6 + sheen), min(1, g + glow * 0.7 + sheen), min(1, b + glow + sheen)
+    # Wi-Fi arcs
+    for radius, alpha in ARCS:
+        d = arc(x, y, CX, CY, radius, 0.043, SPREAD)
+        if d <= 0:
+            r, g, b = lerp(r, 1, alpha), lerp(g, 1, alpha), lerp(b, 1, alpha)
+    # shadow of the needle
+    if needle(x - 0.008, y - 0.014, CX, CY, ANGLE, 0.37, 0.05, 0.016) <= 0:
+        r, g, b = r * 0.72, g * 0.72, b * 0.80
+    # needle and hub (warm accent)
+    if needle(x, y, CX, CY, ANGLE, 0.37, 0.045, 0.014) <= 0 or circle(x, y, CX, CY, 0.072) <= 0:
+        top = max(0.0, min(1.0, (CY - y + 0.1) / 0.45))
+        r, g, b = 1.0, lerp(0.62, 0.86, top), lerp(0.18, 0.36, top)
+    if circle(x, y, CX, CY, 0.030) <= 0:
+        r, g, b = 1.0, 1.0, 1.0
     return (r, g, b, 1.0)
 
 

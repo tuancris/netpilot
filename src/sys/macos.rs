@@ -509,3 +509,11 @@ pub fn http_upload(url: &str, deadline: Instant, counter: &AtomicU64) -> Result<
 pub fn is_installed() -> bool {
     true
 }
+
+/// macOS updates are installed from the disk image; open the release page.
+pub fn install_update(update: &crate::updates::Update) -> Result<(), String> {
+    open_url(&update.page);
+    Err("Opened the release page. Drag the new NetPilot into Applications.".into())
+}
+
+pub fn cleanup_after_update() {}

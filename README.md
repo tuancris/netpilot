@@ -1,81 +1,149 @@
 <p align="center">
-  <img src="packaging/icons/netpilot.png" width="96" height="96" alt="NetPilot icon">
+  <img src="packaging/icons/netpilot.png" width="104" height="104" alt="NetPilot icon">
 </p>
 
 <h1 align="center">NetPilot</h1>
 
-<p align="center">A native Wi-Fi and network monitor for Windows and macOS.</p>
-
 <p align="center">
-  <a href="https://github.com/tuancris/netpilot/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/tuancris/netpilot"></a>
-  <a href="https://github.com/tuancris/netpilot/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/tuancris/netpilot/actions/workflows/ci.yml/badge.svg"></a>
-  <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-blue"></a>
+  Find out why your connection is slow, and get on the fastest Wi-Fi access point.<br>
+  A native network monitor for Windows and macOS. One ~1 MB binary, about 5 MB of RAM, no WebView.
 </p>
 
-NetPilot helps you work out whether a slow connection comes from weak Wi-Fi, a busy channel, your gateway, DNS, or the Internet path. It shows live network quality, ranks nearby access points, and can run an on-demand speed test. On Windows, it can also test and switch among eligible saved access points.
+<p align="center">
+  <a href="https://github.com/tuancris/netpilot/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/tuancris/netpilot?color=4f8dff"></a>
+  <a href="https://github.com/tuancris/netpilot/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/tuancris/netpilot/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-22d3ee"></a>
+  <img alt="Windows and macOS" src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS-8089a0">
+</p>
 
-Built in Rust with Win32 on Windows and AppKit on macOS. NetPilot runs as a regular user, uses native controls, and needs no account or NetPilot server.
+<p align="center">
+  <a href="https://github.com/tuancris/netpilot/releases/latest"><b>Download</b></a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#how-find-fastest-works">How “Find fastest” works</a> ·
+  <a href="CHANGELOG.md">Changelog</a>
+</p>
+
+<p align="center"><img src="docs/screenshots/1-overview.png" alt="NetPilot overview: quality score, latency, jitter, DNS, packet loss and a live quality chart" width="860"></p>
+
+## Why NetPilot
+
+Office and home networks often have several access points with the same name. Windows usually stays on the one it joined first, even when you have moved next to a better one, and a slow page could be weak signal, a crowded 2.4 GHz channel, the router, DNS or your provider. NetPilot measures each layer and tells you which one is the problem.
+
+- **One quality score.** Signal, latency, jitter, packet loss and throughput become a 0–100 score that updates every few seconds.
+- **Every layer measured.** Router latency, Internet latency, jitter, DNS lookup time and packet loss are shown side by side, so you can see whether the slowdown is your Wi-Fi or the Internet.
+- **The fastest access point.** NetPilot ranks every access point in range by predicted speed. On Windows, **Find fastest** joins each saved candidate, measures real download speed and keeps the winner. If something goes wrong it puts you back where you started.
+- **Plain-language diagnostics.** Findings such as “the 2.4 GHz channel is busy” or “DNS is slow, the network is fine”, each with evidence, a confidence level and what to do about it.
+- **Native and light.** Win32 on Windows and AppKit on macOS, written in Rust. The whole window is drawn by NetPilot, so it uses about 5 MB of private memory and stays out of the way in the tray.
+- **Private.** No account, no telemetry and no NetPilot server. Settings and history stay on your computer.
+
+## Screenshots
+
+| Wi-Fi: access points ranked by predicted speed | Diagnostics in plain words |
+| --- | --- |
+| <img src="docs/screenshots/2-wifi.png" alt="Wi-Fi page with Find fastest results and nearby access points"> | <img src="docs/screenshots/4-diagnostics.png" alt="Diagnostics page"> |
+| **History: speed tests and every change** | **Settings** |
+| <img src="docs/screenshots/5-history.png" alt="History page"> | <img src="docs/screenshots/6-settings.png" alt="Settings page"> |
+
+Screenshots use sample data (`NETPILOT_DEMO=1`), not a real network.
 
 ## Download
 
-| Platform | Package |
+| Platform | File |
 | --- | --- |
-| Windows 10/11 x64 | [Per-user installer](https://github.com/tuancris/netpilot/releases/latest/download/netpilot-windows-x64-setup.exe) · [Portable EXE](https://github.com/tuancris/netpilot/releases/latest/download/netpilot-windows-x64.exe) |
-| macOS 11+ (Apple silicon and Intel) | [Universal DMG](https://github.com/tuancris/netpilot/releases/latest/download/netpilot-macos-universal.dmg) |
-| Verify the download | [SHA-256 checksums](https://github.com/tuancris/netpilot/releases/latest/download/SHA256SUMS.txt) |
+| Windows 10/11 x64, installer (recommended) | [netpilot-windows-x64-setup.exe](https://github.com/tuancris/netpilot/releases/latest/download/netpilot-windows-x64-setup.exe) |
+| Windows 10/11 x64, portable | [netpilot-windows-x64.exe](https://github.com/tuancris/netpilot/releases/latest/download/netpilot-windows-x64.exe) |
+| macOS 11+, Apple silicon and Intel | [netpilot-macos-universal.dmg](https://github.com/tuancris/netpilot/releases/latest/download/netpilot-macos-universal.dmg) |
+| Checksums | [SHA256SUMS.txt](https://github.com/tuancris/netpilot/releases/latest/download/SHA256SUMS.txt) |
 
-On macOS, drag NetPilot into Applications. The first Windows and macOS releases are unsigned by a trusted developer identity. Windows may show a SmartScreen warning. macOS may require approval under **System Settings → Privacy & Security**. NetPilot checks GitHub for new releases and shows the release link in **Settings**.
+**Windows.** The installer is per-user and needs no administrator rights. The executables are not code-signed yet, so SmartScreen may warn on first launch: choose **More info → Run anyway**.
+
+**macOS.** Open the DMG and drag NetPilot into Applications. The app is ad-hoc signed and not notarized, so right-click it and choose **Open** the first time, or allow it under **System Settings → Privacy & Security**.
+
+**Updates.** NetPilot checks GitHub Releases at launch and every six hours. When a new version is out, a notification appears and the sidebar shows **Update to x.y.z**. On Windows, **Settings → Install** downloads the new version, checks its SHA-256 digest against the one GitHub publishes, installs it and restarts NetPilot. On macOS, the release page opens so you can replace the app.
 
 ## Quick start
 
-1. Open **Overview** to see connection quality, gateway and Internet latency, jitter, probe loss, and live traffic.
-2. Open **Wi-Fi** and select **Scan** to compare nearby access points. If the operating system hides Wi-Fi details, use **Location settings** to grant access.
-3. On Windows, connect to your saved Wi-Fi and make sure Wi-Fi carries the default route. Select **Wi-Fi → Find fastest** and confirm to test eligible access points. To include other saved Wi-Fi names, enable **Settings → Allow other Wi-Fi**.
-4. Use **Overview → Run speed test** to measure download and upload performance on the active Internet route without changing Wi-Fi.
+1. **Overview** shows the quality score and each measurement. A green dot is good, amber is borderline, red is a problem.
+2. **Wi-Fi → Scan** lists every access point in range with band, signal, channel and predicted speed. If Windows hides Wi-Fi details, select **Open Location settings** and allow location access for desktop apps. Windows requires this before any app can read Wi-Fi names.
+3. **Wi-Fi → Find fastest** (Windows) tests your saved access points one by one and keeps the fastest. Your connection drops for a few seconds per access point, so run it when you are not on a call.
+4. **Wi-Fi → Connect** on a row switches to that access point straight away.
+5. **Overview → Run speed test** measures download, upload and ping on your current connection without changing anything.
+6. **Diagnostics** explains what is slowing you down once NetPilot has about a minute of measurements.
+7. **Settings** chooses how much NetPilot may do on its own:
+
+| Mode | What NetPilot does |
+| --- | --- |
+| **Watch** | Only measures. It never suggests or changes access points. |
+| **Suggest** (default) | Notifies you when a clearly faster access point is in range. You decide whether to switch. |
+| **Auto** | Switches by itself on the Wi-Fi you approved, checks the result and switches back if it is not faster. It waits while a VPN is on or a call or upload is running. |
+
+Closing the window keeps NetPilot in the notification area. Right-click the tray icon to quit. Keyboard: **Ctrl+1…6** or **Ctrl+Tab** switch pages.
+
+## How “Find fastest” works
+
+1. NetPilot scans and ranks access points from signal, band, channel width, Wi-Fi generation, channel load and how each one performed for you before. This ranking is a prediction.
+2. **Find fastest** joins each eligible access point in turn: same network name by default, or every saved network if you turn on **Include other saved networks**.
+3. For each one it confirms that Windows really joined that access point (by BSSID) and that the Wi-Fi adapter carries the default route, then measures download speed and latency.
+4. It keeps the fastest. Close results are decided by latency. If the test is cancelled or an access point cannot be verified, NetPilot returns you to the original one and says so.
+
+Each trial briefly interrupts the connection and transfers data. Results depend on the Wi-Fi driver and conditions at the time. NetPilot never changes DNS, IP settings, MAC addresses or routes. On macOS the system decides which access point to join, so NetPilot ranks and monitors only.
 
 | Feature | Windows | macOS |
 | --- | --- | --- |
-| Network monitoring, diagnostics, and local history | Yes | Yes |
-| Nearby access-point scans and predicted ranking | Yes | Yes, with available CoreWLAN data |
-| On-demand Internet speed test | Yes | Yes |
-| Switch to a saved access point and verify the change | Yes, subject to adapter and driver support | Managed by macOS |
-| Compare saved access points by measured download speed | Yes | — |
-| Optional automatic roaming on an approved saved profile | Yes | — |
-| Tray/menu-bar mode and release notifications | Yes | Yes |
-
-## What “fastest” means
-
-The scan ranks access points using available evidence such as signal, band, channel width, channel load, and local history. The scan score is a prediction. The Windows **Find fastest** test checks the actual access-point address and Wi-Fi route before accepting measurements. It compares download speed and uses latency to break close results. If the test is canceled or the selected access point cannot be verified, NetPilot attempts to restore the original connection and reports the outcome.
-
-Windows starts in **Suggest** mode. **Auto** is opt-in for a saved profile, and NetPilot uses VPN and sustained-upload checks to avoid switching during some active sessions. A timed trial briefly changes the connection and can use substantial data. Results depend on the driver, Internet path, and conditions at the time of testing. NetPilot leaves DNS, IP addressing, MAC addresses, and routing policy to the operating system.
+| Quality score, latency, jitter, DNS, loss, live traffic | ✓ | ✓ |
+| Diagnostics and local history | ✓ | ✓ |
+| Access point scan and predicted ranking | ✓ | ✓ (CoreWLAN data) |
+| On-demand speed test | ✓ | ✓ |
+| Switch to an access point, verified | ✓ | — |
+| Find fastest (measured comparison) | ✓ | — |
+| Automatic switching on an approved network | ✓ | — |
+| Tray / menu-bar mode, release notifications | ✓ | ✓ |
+| One-click update | ✓ | Opens the release page |
 
 ## Data and network activity
 
-- No telemetry or Wi-Fi passwords are collected by NetPilot. Settings and bounded history stay under `%LOCALAPPDATA%\NetPilot` on Windows and `~/Library/Application Support/NetPilot` on macOS.
-- Routine checks use small TCP, DNS, and gateway probes. The default TCP targets are `1.1.1.1:443` and `8.8.8.8:443`. The DNS probe uses the system resolver.
-- On-demand bandwidth tests use Cloudflare’s speed test endpoints. Release checks use GitHub.
-- Location permission lets the operating system disclose Wi-Fi identifiers to NetPilot. On recent Windows builds, the relevant setting is **Settings → Privacy & security → Location**. [Microsoft Wi-Fi permissions](https://learn.microsoft.com/windows/win32/nativewifi/wi-fi-access-location-changes) · [Apple CoreWLAN](https://developer.apple.com/documentation/corewlan)
+- Settings and up to 600 measurement points live in `%LOCALAPPDATA%\NetPilot` on Windows and `~/Library/Application Support/NetPilot` on macOS. NetPilot collects no telemetry and never reads Wi-Fi passwords.
+- Routine checks are small: a ping to your router, TCP handshakes with `1.1.1.1:443` and `8.8.8.8:443`, and an occasional DNS lookup through the system resolver.
+- Speed tests and Find fastest use Cloudflare’s speed test endpoints and can transfer hundreds of megabytes. They only run when you ask.
+- Update checks call the GitHub Releases API.
+- Windows only shows Wi-Fi names and access point addresses to apps that have location access. See [Microsoft: Wi-Fi access and location](https://learn.microsoft.com/windows/win32/nativewifi/wi-fi-access-location-changes) and [Apple CoreWLAN](https://developer.apple.com/documentation/corewlan).
 
-## Windows footprint
+## Footprint
 
-On one Windows 11 Pro test machine (build 26300), the x64 release build used **3.70–3.83 MiB of private memory** and **20.75–20.86 MiB of working set** with the dashboard open in Watch mode. Figures cover ten one-second samples with the app idle and no speed test. The local portable executable was **649 KiB**. Resource use can vary across systems and while testing a connection.
+On a Windows 11 Pro test machine, the x64 release build used about **5 MB of private memory** and about **23 MB of working set** with the window open on Overview. Hidden in the tray it probes less often. The portable executable is under 1 MB. Figures vary with the system and go up briefly during a speed test.
 
-## Build and test
+## Build from source
 
-Use stable Rust and the native build tools for the host OS. For Windows, install the MSVC toolchain and Windows SDK. For macOS, install Xcode Command Line Tools.
+Use stable Rust (1.85+). On Windows install the MSVC toolchain and Windows SDK; on macOS install the Xcode Command Line Tools.
 
 ```sh
-cargo build --locked --release
+cargo build --release --locked
 cargo test --locked
 cargo clippy --locked --all-targets
 ```
 
-From a terminal, run `netpilot version`, `netpilot status`, or `netpilot scan`. On macOS, the release binary is also available at `/Applications/NetPilot.app/Contents/MacOS/netpilot`.
+The release binary also works from a terminal: `netpilot version`, `netpilot status`, `netpilot scan`.
 
-The shared Rust code under `src/` contains the probe loop, scoring, diagnostics, switching policy, and local JSON storage. `src/sys/` contains OS integrations. `src/ui/` contains the native frontends and their shared view model. GitHub Actions verifies tagged versions and packages the Windows installer, portable executable, and universal macOS DMG with SHA-256 checksums.
+Run with sample data, or save every page as an image:
+
+```powershell
+$env:NETPILOT_DEMO = 1; .\target\release\netpilot.exe
+$env:NETPILOT_DATA_DIR = "$env:TEMP\np"; $env:NETPILOT_CAPTURE = "$env:TEMP\shots"; .\target\release\netpilot.exe --smoke
+```
+
+| Path | Contents |
+| --- | --- |
+| `src/engine.rs`, `probe.rs`, `score.rs` | Measurement loop and quality score |
+| `src/pilot.rs`, `diagnose.rs` | Switching policy, Find fastest, diagnostics |
+| `src/sys/` | OS integration: Native Wi-Fi, IP Helper, WinHTTP on Windows; CoreWLAN on macOS |
+| `src/ui/win32.rs` | Windows interface, drawn with GDI+ and GDI into one back buffer |
+| `src/ui/macos.rs` | macOS interface (AppKit) |
+| `src/ui/view.rs` | Shared view model and actions |
+
+Pushing a tag `vX.Y.Z` that matches `Cargo.toml` and `CHANGELOG.md` makes GitHub Actions build the Windows installer, the portable executable and a universal macOS DMG, then publish them with SHA-256 checksums.
 
 ## Contributing
 
-Bug reports are welcome. Include the OS version, adapter model, the feature you were using, and the observed behavior. Remove private network names, IP addresses, and access-point addresses from reports. [Open an issue](https://github.com/tuancris/netpilot/issues/new)
+Bug reports and pull requests are welcome. For Wi-Fi problems, include the Windows or macOS version, the Wi-Fi adapter model, what you did and what happened. Remove network names, IP addresses and access point addresses before posting. [Open an issue](https://github.com/tuancris/netpilot/issues/new)
 
 Released under the [MIT License](LICENSE).

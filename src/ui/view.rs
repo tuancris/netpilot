@@ -20,7 +20,7 @@ pub const TABS: [&str; 6] = [
     "Settings",
 ];
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Action {
     Scan,
     Location,
@@ -28,17 +28,28 @@ pub enum Action {
     Find,
     Connect(crate::model::Mac),
     Cancel,
+    #[cfg_attr(windows, allow(dead_code))]
     Mode,
+    #[cfg_attr(windows, allow(dead_code))]
     Auto,
     Other,
     Tray,
     Startup,
     Update,
     Release,
+    /// Download, verify and run the newer release.
+    Install,
+    SetMode(Mode),
+    Notifications,
+    RespectVpn,
+    RespectCalls,
+    Website,
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 pub struct Button(pub String, pub Action);
 
+#[cfg_attr(windows, allow(dead_code))]
 pub struct View {
     pub heading: String,
     pub body: String,
@@ -56,6 +67,11 @@ pub struct Controller {
     update_status: String,
     pub update_notice: Option<String>,
     pub message: Option<String>,
+    installing: Option<Receiver<Result<(), String>>>,
+    /// The update installer is running; the window should exit.
+    pub quit_requested: bool,
+    /// Sample data for screenshots (`NETPILOT_DEMO=1`).
+    demo: bool,
 }
 
 impl Controller {
@@ -73,8 +89,15 @@ impl Controller {
             update_status: String::new(),
             update_notice: None,
             message: None,
+            installing: None,
+            quit_requested: false,
+            demo: std::env::var_os("NETPILOT_DEMO").is_some(),
         };
-        if !smoke {
+        if controller.demo {
+            controller.snapshot = super::demo::snapshot();
+            controller.update_status = format!("NetPilot {} is up to date.", updates::CURRENT);
+        }
+        if !smoke && !controller.demo {
             controller.check_update();
         }
         controller
@@ -83,7 +106,26 @@ impl Controller {
     pub fn poll(&mut self, smoke: bool) -> bool {
         let mut changed = false;
         if let Some(s) = self.engine.snapshot_since(&mut self.seen) {
-            self.snapshot = s;
+            if !self.demo {
+                self.snapshot = s;
+                changed = true;
+            }
+        }
+        if let Some(result) = self.installing.as_ref().and_then(|r| match r.try_recv() {
+            Ok(value) => Some(value),
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Some(Err("The installer was interrupted.".into()))
+            }
+            Err(mpsc::TryRecvError::Empty) => None,
+        }) {
+            self.installing = None;
+            match result {
+                Ok(()) => self.quit_requested = true,
+                Err(e) => {
+                    self.update_status = format!("Update failed: {e}");
+                    self.message = Some(self.update_status.clone());
+                }
+            }
             changed = true;
         }
         if let Some(result) = self.checking.as_ref().and_then(|r| match r.try_recv() {
@@ -112,6 +154,7 @@ impl Controller {
             changed = true;
         }
         if !smoke
+            && !self.demo
             && self
                 .last_check
                 .is_some_and(|t| t.elapsed() >= Duration::from_secs(updates::CHECK_EVERY_SECS))
@@ -135,13 +178,49 @@ impl Controller {
         });
     }
 
+    pub fn update(&self) -> Option<&Update> {
+        self.update.as_ref()
+    }
+
+    pub fn update_status(&self) -> &str {
+        &self.update_status
+    }
+
+    pub fn checking_update(&self) -> bool {
+        self.checking.is_some()
+    }
+
+    pub fn installing(&self) -> bool {
+        self.installing.is_some()
+    }
+
+    fn install(&mut self) {
+        let Some(update) = self.update.clone() else {
+            return;
+        };
+        if self.installing.is_some() {
+            return;
+        }
+        if update.download.is_none() || update.sha256.is_none() {
+            crate::sys::open_url(&update.page);
+            return;
+        }
+        self.update_status = format!("Downloading NetPilot {}…", update.version);
+        let (tx, rx) = mpsc::channel();
+        self.installing = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::sys::install_update(&update));
+        });
+    }
+
     pub fn confirmation(&self, action: Action) -> Option<String> {
         match action {
             Action::Speed => Some("Run a download and upload test against Cloudflare? It can use substantial data.".into()),
             Action::Find => Some("Temporarily switch between eligible saved access points and measure download speed? This can interrupt your connection and use substantial data.".into()),
             Action::Connect(mac) => self.snapshot.ranked.iter().find(|c| c.bss.bssid == mac)
                 .map(|c| format!("Switch to {} ({})? Your connection may briefly drop.", describe(&c.bss), mac.masked())),
-            Action::Auto if self.snapshot.settings.mode != Mode::Auto => Some("Allow NetPilot to switch access points automatically on the currently connected saved Wi-Fi profile? Only enable this on networks where you have permission.".into()),
+            Action::Install => self.update.as_ref().map(|u| format!("Download NetPilot {} from GitHub, verify its checksum, then install it and restart?", u.version)),
+            Action::SetMode(Mode::Auto) | Action::Auto if self.snapshot.settings.mode != Mode::Auto => Some("Allow NetPilot to switch access points automatically on the currently connected saved Wi-Fi profile? Only enable this on networks where you have permission.".into()),
             _ => None,
         }
     }
@@ -162,6 +241,47 @@ impl Controller {
                 self.check_update();
                 return;
             }
+            Action::Install => {
+                self.install();
+                return;
+            }
+            Action::Website => {
+                crate::sys::open_url(&format!("https://github.com/{}", updates::REPOSITORY));
+                return;
+            }
+            Action::SetMode(mode) => {
+                if mode == Mode::Auto {
+                    match self
+                        .snapshot
+                        .link
+                        .as_ref()
+                        .filter(|l| !l.profile.is_empty())
+                    {
+                        Some(link) => settings.auto_profile = Some(link.profile.clone()),
+                        None => {
+                            self.message =
+                                Some("Connect to a saved Wi-Fi network to enable Auto.".into());
+                            return;
+                        }
+                    }
+                } else {
+                    settings.auto_profile = None;
+                }
+                settings.mode = mode;
+                Command::Settings(settings)
+            }
+            Action::Notifications => {
+                settings.notifications = !settings.notifications;
+                Command::Settings(settings)
+            }
+            Action::RespectVpn => {
+                settings.respect_vpn = !settings.respect_vpn;
+                Command::Settings(settings)
+            }
+            Action::RespectCalls => {
+                settings.respect_calls = !settings.respect_calls;
+                Command::Settings(settings)
+            }
             Action::Release => {
                 if let Some(update) = &self.update {
                     crate::sys::open_url(&update.page);
@@ -169,8 +289,10 @@ impl Controller {
                 return;
             }
             Action::Startup => {
-                self.message = Some(match crate::sys::set_autostart(!crate::sys::autostart()) {
-                    Ok(()) => "Login preference updated.".into(),
+                let on = !crate::sys::autostart();
+                self.message = Some(match crate::sys::set_autostart(on) {
+                    Ok(()) if on => "NetPilot will start when you sign in.".into(),
+                    Ok(()) => "NetPilot will no longer start when you sign in.".into(),
                     Err(e) => e,
                 });
                 return;
@@ -208,9 +330,16 @@ impl Controller {
                 Command::Settings(settings)
             }
         };
+        if self.demo {
+            if let Command::Settings(settings) = command {
+                self.snapshot.settings = settings;
+            }
+            return;
+        }
         self.engine.send(command);
     }
 
+    #[cfg_attr(windows, allow(dead_code))]
     pub fn view(&self) -> View {
         let s = &self.snapshot;
         let mut body = String::new();

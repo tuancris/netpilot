@@ -28,6 +28,10 @@ fn main() {
         }
     }
 
+    if std::env::args().nth(1).is_none() || std::env::args().nth(1).as_deref() == Some("--tray") {
+        sys::cleanup_after_update();
+    }
+
     let result = match std::env::args().nth(1).as_deref() {
         None => ui::run(false, false),
         Some("--tray") => ui::run(true, false),

@@ -1031,3 +1031,93 @@ mod tests {
         assert!(list.iter().filter(|a| a.primary).count() <= 1);
     }
 }
+
+fn update_dir() -> PathBuf {
+    std::env::temp_dir().join("NetPilot-update")
+}
+
+/// Download the release asset, check it against GitHub's SHA-256 digest and
+/// start it. The installer closes NetPilot and starts the new version; the
+/// portable build swaps its own executable and relaunches.
+pub fn install_update(update: &crate::updates::Update) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+
+    let url = update
+        .download
+        .as_deref()
+        .ok_or("No download for this platform")?;
+    let expected = update
+        .sha256
+        .as_deref()
+        .ok_or("GitHub published no checksum")?;
+    let dir = update_dir();
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join(crate::updates::asset_name());
+    let mut file = std::fs::File::create(&path).map_err(|e| e.to_string())?;
+    let mut hasher = Sha256::new();
+    let mut written = 0u64;
+    let mut failure = None;
+    fetch(url, 30_000, &mut |chunk| {
+        hasher.update(chunk);
+        written += chunk.len() as u64;
+        if written > 256 * 1024 * 1024 {
+            return Err("download too large".into());
+        }
+        if let Err(e) = file.write_all(chunk) {
+            failure = Some(e.to_string());
+            return Ok(false);
+        }
+        Ok(true)
+    })?;
+    if let Some(e) = failure {
+        return Err(e);
+    }
+    file.sync_all().map_err(|e| e.to_string())?;
+    drop(file);
+    let actual: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    if actual != expected {
+        let _ = std::fs::remove_file(&path);
+        return Err("The download does not match GitHub's checksum.".into());
+    }
+    if is_installed() {
+        let file = wide(&path);
+        let params = wide("/SILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS");
+        let mut info: windows_sys::Win32::UI::Shell::SHELLEXECUTEINFOW =
+            unsafe { std::mem::zeroed() };
+        info.cbSize =
+            std::mem::size_of::<windows_sys::Win32::UI::Shell::SHELLEXECUTEINFOW>() as u32;
+        info.fMask = windows_sys::Win32::UI::Shell::SEE_MASK_NOASYNC;
+        info.lpFile = file.as_ptr();
+        info.lpParameters = params.as_ptr();
+        info.nShow = SW_SHOWNORMAL;
+        if unsafe { windows_sys::Win32::UI::Shell::ShellExecuteExW(&mut info) } == 0 {
+            return Err("Could not start the installer".into());
+        }
+        return Ok(());
+    }
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let old = exe.with_extension("old");
+    let _ = std::fs::remove_file(&old);
+    std::fs::rename(&exe, &old).map_err(|e| e.to_string())?;
+    if let Err(error) = std::fs::copy(&path, &exe) {
+        let _ = std::fs::rename(&old, &exe);
+        return Err(error.to_string());
+    }
+    std::process::Command::new(&exe)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn cleanup_after_update() {
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = std::fs::remove_file(exe.with_extension("old"));
+    }
+    let _ = std::fs::remove_dir_all(update_dir());
+}

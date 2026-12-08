@@ -9,4 +9,5 @@ pub use win32::run;
 mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::run;
+mod demo;
 mod view;
