@@ -15,20 +15,34 @@ pub enum Mode {
     Auto,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Language {
+    /// Follow the operating system.
+    #[default]
+    System,
+    English,
+    Vietnamese,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub mode: Mode,
-    /// Saved profile explicitly authorized for automatic switching.
-    pub auto_profile: Option<String>,
-    /// Also consider other saved networks (different names), not just other
-    /// access points of the current network. Off by default: another saved
-    /// network may be a metered phone hotspot or a captive portal.
+    pub language: Language,
+    /// Also move between different saved networks (different names), not
+    /// only between access points of the current network. Networks that look
+    /// like a phone hotspot are never chosen automatically.
+    ///
+    /// Stored under a new key: v0.2 kept a different, off-by-default option
+    /// under `other_networks`, which is ignored now.
+    #[serde(rename = "switch_networks")]
     pub other_networks: bool,
     /// Keep running in the notification area when the window is closed.
     pub close_to_tray: bool,
     pub notifications: bool,
-    /// Do not switch while a VPN carries traffic.
+    /// Do not switch while a VPN carries the Internet traffic (holds the
+    /// default route). Mesh tools such as Tailscale or ZeroTier that only
+    /// reach private addresses never pause switching.
     pub respect_vpn: bool,
     /// Do not switch during sustained two-way traffic (calls, streaming).
     pub respect_calls: bool,
@@ -44,8 +58,8 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             mode: Mode::Suggest,
-            auto_profile: None,
-            other_networks: false,
+            language: Language::System,
+            other_networks: true,
             close_to_tray: true,
             notifications: true,
             respect_vpn: true,
@@ -69,14 +83,13 @@ impl Settings {
             .unwrap_or_default();
         if !crate::sys::can_switch() {
             s.mode = Mode::Watch;
-        } else if s.mode == Mode::Auto && s.auto_profile.as_deref().is_none_or(str::is_empty) {
-            s.mode = Mode::Suggest;
         }
         s.interval = s.interval.clamp(1, 60);
         s.min_gain = s.min_gain.clamp(5.0, 50.0);
         if crate::probe::parse_targets(&s.targets).is_empty() {
             s.targets = Settings::default().targets;
         }
+        crate::i18n::apply(s.language);
         s
     }
 
@@ -92,5 +105,19 @@ impl Settings {
         )
         .map_err(|e| e.to_string())?;
         fs::rename(&tmp, &p).map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_settings_turn_on_network_switching() {
+        let old = r#"{"mode":"Auto","auto_profile":"Office","other_networks":false}"#;
+        let s: Settings = serde_json::from_str(old).unwrap();
+        assert_eq!(s.mode, Mode::Auto);
+        assert!(s.other_networks);
+        assert_eq!(s.language, Language::System);
     }
 }

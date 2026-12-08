@@ -34,6 +34,39 @@ pub const RESUGGEST: u64 = 15 * 60;
 /// A switch is allowed without degradation when the gain is this much larger.
 const CLEAR_WIN: f64 = 10.0;
 const MIN_CONFIDENCE: f64 = 0.6;
+/// Extra gain required to move to a different network that NetPilot has never
+/// measured: a stronger radio there says nothing about its Internet uplink.
+const NEW_NETWORK_EXTRA: f64 = 10.0;
+/// After you pick an access point by hand, Autopilot leaves it alone this long
+/// unless the connection actually degrades.
+pub const MANUAL_HOLD: u64 = 30 * 60;
+
+/// SSIDs that are usually a phone sharing mobile data. Never chosen
+/// automatically: they are metered and often slower than they look.
+const HOTSPOT_HINTS: &[&str] = &[
+    "iphone",
+    "ipad",
+    "android",
+    "galaxy",
+    "redmi",
+    "xiaomi",
+    "poco",
+    "oppo",
+    "vivo",
+    "realme",
+    "oneplus",
+    "pixel",
+    "nokia",
+    "hotspot",
+    "mobile",
+    "'s phone",
+    "’s phone",
+];
+
+pub fn looks_like_hotspot(ssid: &str) -> bool {
+    let s = ssid.to_lowercase();
+    HOTSPOT_HINTS.iter().any(|h| s.contains(h))
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Candidate {
@@ -42,6 +75,13 @@ pub struct Candidate {
     pub current: bool,
     /// Can be joined with a saved profile and is allowed by the settings.
     pub eligible: bool,
+    /// Probably a phone hotspot: can be joined by hand, never automatically.
+    pub hotspot: bool,
+    /// Can be joined by hand: a saved network that is not the current AP.
+    /// Wider than `eligible`, which also applies the automatic-switch rules.
+    pub joinable: bool,
+    /// NetPilot has measured this access point before.
+    pub measured: bool,
     pub why_not: Option<String>,
     /// Why it would be better than the current AP.
     pub reasons: Vec<String>,
@@ -109,11 +149,15 @@ pub fn rank(
             } else {
                 None
             };
+            let other_network = link.is_some_and(|l| l.ssid != b.ssid);
             Candidate {
                 bss: b.clone(),
                 prediction,
                 current,
                 eligible: !current && why_not.is_none(),
+                joinable: !current && b.profile.is_some(),
+                hotspot: other_network && looks_like_hotspot(&b.ssid),
+                measured: history.is_some(),
                 why_not,
                 reasons: Vec::new(),
             }
@@ -185,7 +229,7 @@ impl Block {
         match self {
             Block::Vpn => tr!("VPN is active", "Đang bật VPN"),
             Block::Busy => tr!("call or upload in progress", "đang gọi hoặc tải lên"),
-            Block::Task => tr!("a test is running", "đang chạy kiểm tra"),
+            Block::Task => tr!("busy switching or testing", "đang chuyển hoặc đo mạng"),
         }
     }
 }
@@ -244,6 +288,9 @@ pub struct Pilot {
     pub phase: Phase,
     last_scan_request: u64,
     suggested: HashMap<Mac, u64>,
+    /// You chose an access point by hand: no automatic move before this time
+    /// unless the connection degrades.
+    pub hold_until: u64,
 }
 
 impl Default for Pilot {
@@ -252,13 +299,28 @@ impl Default for Pilot {
             phase: Phase::Monitoring,
             last_scan_request: 0,
             suggested: HashMap::new(),
+            hold_until: 0,
         }
     }
 }
 
 impl Pilot {
+    /// You switched by hand: drop any pending verification and keep this AP.
+    pub fn manual(&mut self, now: u64) {
+        self.phase = Phase::Monitoring;
+        self.hold_until = now + MANUAL_HOLD;
+    }
+
     pub fn status(&self, now: u64) -> String {
         match &self.phase {
+            Phase::Monitoring if self.hold_until > now => format!(
+                "{} {} min",
+                tr!(
+                    "Keeping the access point you chose for",
+                    "Giữ điểm phát bạn đã chọn thêm"
+                ),
+                (self.hold_until - now).div_ceil(60)
+            ),
             Phase::Monitoring => tr!("Watching", "Đang theo dõi").into(),
             Phase::Degraded { since } => format!(
                 "{} {}s",
@@ -283,7 +345,10 @@ impl Pilot {
         }
     }
 
-    /// The best candidate worth moving to, if any.
+    /// The best candidate worth moving to, if any: the highest prediction
+    /// that clears its own bar. Another access point of the same network needs
+    /// `min_gain` (plus `CLEAR_WIN` while the connection is still fine); a
+    /// different network that was never measured needs `NEW_NETWORK_EXTRA` more.
     pub fn best<'a>(
         &self,
         obs: &Obs<'a>,
@@ -291,17 +356,23 @@ impl Pilot {
         degraded: bool,
     ) -> Option<&'a Candidate> {
         let current = obs.ranked.iter().find(|c| c.current)?;
-        let best = obs
-            .ranked
-            .iter()
-            .find(|c| c.eligible && c.prediction.confidence >= MIN_CONFIDENCE)?;
-        let gain = best.prediction.score - current.prediction.score;
-        let needed = if degraded {
+        let base = if degraded {
             settings.min_gain
         } else {
             settings.min_gain + CLEAR_WIN
         };
-        (gain >= needed).then_some(best)
+        obs.ranked.iter().find(|c| {
+            if !c.eligible || c.hotspot || c.prediction.confidence < MIN_CONFIDENCE {
+                return false;
+            }
+            let other_network = c.bss.ssid != current.bss.ssid;
+            let needed = if other_network && !c.measured {
+                base + NEW_NETWORK_EXTRA
+            } else {
+                base
+            };
+            c.prediction.score - current.prediction.score >= needed
+        })
     }
 
     /// The engine tells us it started a switch.
@@ -397,6 +468,11 @@ impl Pilot {
             return Decision::Nothing;
         }
 
+        // Respect a hand-picked AP while it keeps working.
+        if now < self.hold_until && !degraded {
+            return Decision::Nothing;
+        }
+
         let Some(best) = self.best(obs, settings, degraded) else {
             return Decision::Nothing;
         };
@@ -461,9 +537,90 @@ mod tests {
         ];
         let settings = Settings {
             mode,
+            other_networks: false,
             ..Settings::default()
         };
         (scan, settings, Store::default())
+    }
+
+    #[test]
+    fn auto_moves_to_a_clearly_better_saved_network() {
+        // Current network is weak; another saved network is strong.
+        let scan = vec![
+            bss(1, "Office", -80, Band::G2, true),
+            bss(2, "Home-5G", -42, Band::G5, true),
+            bss(3, "Tuan's iPhone", -35, Band::G5, true),
+        ];
+        let settings = Settings {
+            mode: Mode::Auto,
+            ..Settings::default()
+        };
+        assert!(settings.other_networks, "on by default");
+        let l = link(&scan[0]);
+        let ranked = rank(&scan, Some(&l), &Store::default(), &settings, 0);
+        let phone = ranked
+            .iter()
+            .find(|c| c.bss.bssid == scan[2].bssid)
+            .unwrap();
+        assert!(
+            phone.hotspot && phone.eligible,
+            "hotspots stay joinable by hand"
+        );
+        let mut p = Pilot::default();
+        let d = run(
+            &mut p,
+            &scan,
+            &l,
+            &settings,
+            &Store::default(),
+            1000,
+            80.0,
+            None,
+        );
+        assert!(
+            matches!(d, Decision::Switch(ref c) if c.bss.ssid == "Home-5G"),
+            "{d:?}"
+        );
+    }
+
+    #[test]
+    fn unmeasured_networks_need_a_larger_gain() {
+        let scan = vec![
+            bss(1, "Office", -60, Band::G5, true),
+            bss(2, "Cafe", -52, Band::G5, true),
+        ];
+        let settings = Settings {
+            mode: Mode::Auto,
+            ..Settings::default()
+        };
+        let l = link(&scan[0]);
+        let ranked = rank(&scan, Some(&l), &Store::default(), &settings, 0);
+        let gain = ranked[0].prediction.score
+            - ranked.iter().find(|c| c.current).unwrap().prediction.score;
+        let obs = Obs {
+            now: 1000,
+            link: Some(&l),
+            online: true,
+            score: Some(40.0),
+            ranked: &ranked,
+            scan_at: Some(1000),
+            block: None,
+        };
+        let p = Pilot::default();
+        // A gain that would move between APs of one network is not enough
+        // to jump to an unknown network.
+        if gain < settings.min_gain + NEW_NETWORK_EXTRA {
+            assert!(p.best(&obs, &settings, true).is_none(), "gain {gain}");
+        }
+    }
+
+    #[test]
+    fn hotspot_names() {
+        assert!(looks_like_hotspot("Tuan's iPhone"));
+        assert!(looks_like_hotspot("Galaxy A54 1234"));
+        assert!(looks_like_hotspot("AndroidAP_7F2"));
+        assert!(!looks_like_hotspot("SONHA"));
+        assert!(!looks_like_hotspot("Viettel_5G"));
     }
 
     #[test]
@@ -592,6 +749,50 @@ mod tests {
             matches!(d, Decision::Suggest(_)),
             "VPN must turn a switch into a suggestion: {d:?}"
         );
+    }
+
+    #[test]
+    fn hand_picked_ap_is_kept_until_it_degrades() {
+        let (scan, settings, store) = setup(Mode::Auto);
+        // You picked the far AP even though a clearly better one is nearby.
+        let l = link(&scan[0]);
+        let mut p = Pilot::default();
+        p.phase = Phase::Cooldown { until: 2000 };
+        p.manual(1000);
+        assert_eq!(p.phase, Phase::Monitoring, "a hand pick ends any cooldown");
+        for t in 1000..1060 {
+            let d = run(&mut p, &scan, &l, &settings, &store, t, 80.0, None);
+            assert!(matches!(d, Decision::Nothing | Decision::Scan), "{d:?}");
+        }
+        // It really degrades: Autopilot may step in again.
+        let mut last = Decision::Nothing;
+        for t in 1060..1100 {
+            last = run(&mut p, &scan, &l, &settings, &store, t, 30.0, None);
+            if matches!(last, Decision::Switch(_)) {
+                break;
+            }
+        }
+        assert!(matches!(last, Decision::Switch(_)), "{last:?}");
+    }
+
+    #[test]
+    fn avoided_ap_stays_joinable_by_hand() {
+        let (scan, settings, mut store) = setup(Mode::Auto);
+        let l = link(&scan[0]);
+        store.avoid(&scan[1].bssid, 5000);
+        let ranked = rank(&scan, Some(&l), &store, &settings, 1000);
+        let c = ranked
+            .iter()
+            .find(|c| c.bss.bssid == scan[1].bssid)
+            .unwrap();
+        assert!(!c.eligible && c.joinable);
+        let unsaved = ranked
+            .iter()
+            .find(|c| c.bss.bssid == scan[3].bssid)
+            .unwrap();
+        assert!(!unsaved.joinable);
+        let current = ranked.iter().find(|c| c.current).unwrap();
+        assert!(!current.joinable);
     }
 
     #[test]

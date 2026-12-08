@@ -60,6 +60,22 @@ unsafe fn from_pwstr(p: *const u16) -> String {
     from_wide(std::slice::from_raw_parts(p, len))
 }
 
+/// Give memory that is not in use back to Windows. Called while the window
+/// is hidden; pages come back on demand when the window opens again.
+pub fn trim_memory() {
+    unsafe {
+        windows_sys::Win32::System::Memory::HeapCompact(
+            windows_sys::Win32::System::Memory::GetProcessHeap(),
+            0,
+        );
+        windows_sys::Win32::System::Threading::SetProcessWorkingSetSize(
+            windows_sys::Win32::System::Threading::GetCurrentProcess(),
+            usize::MAX,
+            usize::MAX,
+        );
+    }
+}
+
 pub fn prefers_vietnamese() -> bool {
     (unsafe { GetUserDefaultUILanguage() } & 0x3FF) == 0x2A
 }

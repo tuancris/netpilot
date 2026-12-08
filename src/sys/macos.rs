@@ -325,6 +325,10 @@ fn user_home() -> PathBuf {
         .unwrap_or_else(std::env::temp_dir)
 }
 
+/// macOS compresses idle memory on its own.
+#[allow(dead_code)]
+pub fn trim_memory() {}
+
 pub fn prefers_vietnamese() -> bool {
     autoreleasepool(|_| unsafe {
         let languages: Retained<AnyObject> = msg_send![class!(NSLocale), preferredLanguages];

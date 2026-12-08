@@ -19,6 +19,7 @@
 <p align="center">
   <a href="https://github.com/tuancris/netpilot/releases/latest"><b>Download</b></a> ·
   <a href="#quick-start">Quick start</a> ·
+  <a href="#how-auto-picks-the-fastest-wi-fi">How Auto works</a> ·
   <a href="#how-find-fastest-works">How “Find fastest” works</a> ·
   <a href="CHANGELOG.md">Changelog</a>
 </p>
@@ -31,9 +32,11 @@ Office and home networks often have several access points with the same name. Wi
 
 - **One quality score.** Signal, latency, jitter, packet loss and throughput become a 0–100 score that updates every few seconds.
 - **Every layer measured.** Router latency, Internet latency, jitter, DNS lookup time and packet loss are shown side by side, so you can see whether the slowdown is your Wi-Fi or the Internet.
-- **The fastest access point.** NetPilot ranks every access point in range by predicted speed. On Windows, **Find fastest** joins each saved candidate, measures real download speed and keeps the winner. If something goes wrong it puts you back where you started.
+- **Always on the fastest Wi-Fi.** In **Auto** mode NetPilot keeps you on the best access point of your network, and on the best of your saved networks when several are in range. Every switch is measured and undone if it is not faster.
+- **The fastest access point, measured.** NetPilot ranks every access point in range by predicted speed. On Windows, **Find fastest** joins each saved candidate, measures real download speed and keeps the winner. If something goes wrong it puts you back where you started.
 - **Plain-language diagnostics.** Findings such as “the 2.4 GHz channel is busy” or “DNS is slow, the network is fine”, each with evidence, a confidence level and what to do about it.
 - **Native and light.** Win32 on Windows and AppKit on macOS, written in Rust. The whole window is drawn by NetPilot, so it uses about 5 MB of private memory and stays out of the way in the tray.
+- **English and Vietnamese.** Pick the language in Settings, or let NetPilot follow Windows or macOS.
 - **Private.** No account, no telemetry and no NetPilot server. Settings and history stay on your computer.
 
 ## Screenshots
@@ -75,14 +78,24 @@ Screenshots use sample data (`NETPILOT_DEMO=1`), not a real network.
 | --- | --- |
 | **Watch** | Only measures. It never suggests or changes access points. |
 | **Suggest** (default) | Notifies you when a clearly faster access point is in range. You decide whether to switch. |
-| **Auto** | Switches by itself on the Wi-Fi you approved, checks the result and switches back if it is not faster. It waits while a VPN is on or a call or upload is running. |
+| **Auto** | Keeps you on the fastest access point and saved network in range. It checks every switch and switches back if it is not faster. It waits while a call or upload is running, or while a full-tunnel VPN carries your traffic. |
 
 Closing the window keeps NetPilot in the notification area. Right-click the tray icon to quit. Keyboard: **Ctrl+1…6** or **Ctrl+Tab** switch pages.
+
+## How Auto picks the fastest Wi-Fi
+
+1. NetPilot measures your connection every few seconds (every 5 seconds when the window is hidden) and scans nearby Wi-Fi once a minute, every 15 seconds when the connection is poor.
+2. It ranks every access point it can join: other access points of your current network, and your other saved networks when **Switch between saved networks** is on (the default).
+3. It moves when the connection has scored below 55 for 15 seconds and another access point is predicted at least 15 points better, or when the connection is fine but another one is at least 25 points better. A saved network NetPilot has never measured needs 10 points more, because a strong signal says nothing about its Internet line.
+4. After a switch it measures for 15 seconds. If the new access point is not better, NetPilot returns to the previous one and avoids the new one for 10 minutes. Switches are at least two minutes apart.
+5. Networks that look like a phone hotspot (“iPhone”, “Galaxy”, “AndroidAP”…) are never chosen automatically, because they use mobile data. You can still join them from the Wi-Fi list.
+
+**VPNs.** Only a VPN that carries your Internet traffic (holds the default route) pauses switching. Mesh networks such as Tailscale and ZeroTier, and split-tunnel VPNs, keep working across a switch and do not pause it.
 
 ## How “Find fastest” works
 
 1. NetPilot scans and ranks access points from signal, band, channel width, Wi-Fi generation, channel load and how each one performed for you before. This ranking is a prediction.
-2. **Find fastest** joins each eligible access point in turn: same network name by default, or every saved network if you turn on **Include other saved networks**.
+2. **Find fastest** joins each eligible access point in turn: the best access points of your network plus the best one of each other saved network (unless you turn off **Switch between saved networks**). Phone hotspots are skipped.
 3. For each one it confirms that Windows really joined that access point (by BSSID) and that the Wi-Fi adapter carries the default route, then measures download speed and latency.
 4. It keeps the fastest. Close results are decided by latency. If the test is cancelled or an access point cannot be verified, NetPilot returns you to the original one and says so.
 
@@ -96,7 +109,7 @@ Each trial briefly interrupts the connection and transfers data. Results depend 
 | On-demand speed test | ✓ | ✓ |
 | Switch to an access point, verified | ✓ | — |
 | Find fastest (measured comparison) | ✓ | — |
-| Automatic switching on an approved network | ✓ | — |
+| Automatic switching between access points and saved networks | ✓ | — |
 | Tray / menu-bar mode, release notifications | ✓ | ✓ |
 | One-click update | ✓ | Opens the release page |
 

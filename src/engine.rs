@@ -134,10 +134,11 @@ impl Snapshot {
         self.adapters.iter().find(|a| a.primary)
     }
 
+    /// A VPN carries the Internet traffic: it holds the route to the probe
+    /// targets. Mesh networks (Tailscale, ZeroTier) and split tunnels only
+    /// reach private addresses and leave this false.
     pub fn vpn(&self) -> bool {
-        self.adapters
-            .iter()
-            .any(|a| a.kind == Kind::Vpn && a.up && !a.ipv4.is_empty())
+        self.primary().is_some_and(|a| a.kind == Kind::Vpn)
     }
 
     pub fn current_candidate(&self) -> Option<&Candidate> {
@@ -391,10 +392,13 @@ impl State {
             c.targets = probe::parse_targets(&self.settings.targets);
             let secs = if self.visible {
                 self.settings.interval
-            } else if self.settings.mode == Mode::Watch {
-                30
             } else {
-                10
+                match self.settings.mode {
+                    Mode::Watch => 30,
+                    Mode::Suggest => 10,
+                    // Auto reacts on its own, so keep watching closely.
+                    Mode::Auto => 5,
+                }
             };
             c.interval = Duration::from_secs(secs);
             c.paused = matches!(
@@ -493,6 +497,10 @@ impl State {
                 match result {
                     Ok(()) => {
                         if !verify {
+                            self.pilot.manual(util::now());
+                            self.reset_windows();
+                            self.refresh_network();
+                            self.rerank();
                             self.log(
                                 EventKind::Switched,
                                 format!(
@@ -506,11 +514,15 @@ impl State {
                         }
                     }
                     Err(e) => {
-                        self.pilot.phase = Phase::Cooldown {
-                            until: util::now() + pilot::COOLDOWN,
-                        };
-                        self.store
-                            .avoid(&target.bss.bssid, util::now() + pilot::AVOID_FOR);
+                        if verify {
+                            self.pilot.phase = Phase::Cooldown {
+                                until: util::now() + pilot::COOLDOWN,
+                            };
+                            self.store
+                                .avoid(&target.bss.bssid, util::now() + pilot::AVOID_FOR);
+                        } else {
+                            self.pilot.hold_until = 0;
+                        }
                         self.log(
                             EventKind::Failed,
                             format!(
@@ -533,7 +545,7 @@ impl State {
             Command::Scan => self.start_scan(),
             Command::Connect(bssid) => {
                 if let Some(c) = self.s.ranked.iter().find(|c| c.bss.bssid == bssid).cloned() {
-                    self.switch(c, true);
+                    self.switch(c, false);
                 }
             }
             Command::SpeedTest => self.start_speed_test(),
@@ -823,13 +835,7 @@ impl State {
                 scan_at: self.s.scan_at,
                 block: self.s.block.clone(),
             };
-            let mut policy = self.settings.clone();
-            if policy.mode == crate::settings::Mode::Auto
-                && self.s.link.as_ref().map(|link| &link.profile) != policy.auto_profile.as_ref()
-            {
-                policy.mode = crate::settings::Mode::Suggest;
-            }
-            self.pilot.tick(&obs, &policy)
+            self.pilot.tick(&obs, &self.settings)
         };
         match decision {
             Decision::Nothing => {}
@@ -861,10 +867,7 @@ impl State {
                     true,
                 );
             }
-            Decision::Switch(c) if c.bss.profile == self.settings.auto_profile => {
-                self.switch(c, true)
-            }
-            Decision::Switch(_) => {}
+            Decision::Switch(c) => self.switch(c, true),
             Decision::Verified { to, before, after } => {
                 let name = self
                     .s
@@ -947,9 +950,25 @@ impl State {
                 .is_some_and(|link| !link.profile.is_empty() && !link.bssid.is_zero())
     }
 
+    /// `verify` marks an automatic switch: it is measured and rolled back if it
+    /// is not better. A hand-picked switch (`verify == false`) just joins the AP
+    /// you chose and Autopilot keeps it.
     fn switch(&mut self, target: Candidate, verify: bool) {
-        if !target.eligible || !self.switching_allowed() {
+        let allowed = if verify {
+            target.eligible && self.switching_allowed()
+        } else {
+            target.joinable
+                && crate::sys::can_switch()
+                && self.s.task.is_none()
+                && self.s.link.is_some()
+        };
+        if !allowed {
             return;
+        }
+        if !verify {
+            // Your choice wins over any automatic step in progress.
+            self.pilot.manual(util::now());
+            self.store.avoid(&target.bss.bssid, 0);
         }
         let Some(profile) = target.bss.profile.clone() else {
             return;
@@ -1042,7 +1061,7 @@ impl State {
         let mut plan: Vec<Candidate> = Vec::new();
         let current_ssid = self.s.link.as_ref().map(|l| l.ssid.clone());
         for c in &self.s.ranked {
-            if !c.eligible && !c.current {
+            if (!c.eligible || c.hotspot) && !c.current {
                 continue;
             }
             if c.bss.rssi < -82 {
@@ -1356,4 +1375,30 @@ pub fn fmt_ms(v: Option<f64>) -> String {
 
 pub fn fmt_score(v: Option<f64>) -> String {
     v.map(|s| format!("{s:.0}")).unwrap_or_else(|| "—".into())
+}
+
+#[cfg(test)]
+mod vpn_tests {
+    use super::*;
+
+    fn adapter(kind: Kind, primary: bool) -> Adapter {
+        Adapter {
+            kind,
+            up: true,
+            ipv4: vec!["100.64.0.2/32".into()],
+            primary,
+            ..Adapter::default()
+        }
+    }
+
+    #[test]
+    fn mesh_vpn_without_default_route_does_not_pause_switching() {
+        let mut s = Snapshot {
+            adapters: vec![adapter(Kind::Wifi, true), adapter(Kind::Vpn, false)],
+            ..Snapshot::default()
+        };
+        assert!(!s.vpn(), "Tailscale next to Wi-Fi is not a full tunnel");
+        s.adapters = vec![adapter(Kind::Wifi, false), adapter(Kind::Vpn, true)];
+        assert!(s.vpn(), "a VPN holding the default route pauses switching");
+    }
 }

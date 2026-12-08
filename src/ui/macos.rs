@@ -12,8 +12,8 @@ use objc2::{
     sel, AnyThread, DefinedClass, MainThreadMarker,
 };
 
-use super::view::{Action, Controller, TABS};
-use crate::sys::text;
+use super::view::{tabs, Action, Controller};
+use crate::{i18n::tr, sys::text};
 
 #[link(name = "AppKit", kind = "framework")]
 extern "C" {}
@@ -56,6 +56,8 @@ struct Ui {
     _status_item: Retained<AnyObject>,
     heading: Retained<AnyObject>,
     body: Retained<AnyObject>,
+    tab_buttons: Vec<Retained<AnyObject>>,
+    menu_items: Vec<Retained<AnyObject>>,
     buttons: Vec<Retained<AnyObject>>,
     actions: RefCell<Vec<Action>>,
     last_body: RefCell<String>,
@@ -77,7 +79,7 @@ define_class!(
             let Some(ui) = self.ivars().get() else { return };
             let tag: isize = unsafe { msg_send![sender, tag] };
             if let Ok(index) = usize::try_from(tag) {
-                if index < TABS.len() {
+                if index < tabs().len() {
                     ui.dashboard.borrow_mut().tab = index;
                     self.refresh();
                 }
@@ -117,7 +119,7 @@ define_class!(
             let changed = ui.dashboard.borrow_mut().poll(ui.smoke.is_some());
             if let Some(step) = &ui.smoke {
                 let index = step.get();
-                if index == TABS.len() {
+                if index == tabs().len() {
                     self.quit();
                     return;
                 }
@@ -204,6 +206,13 @@ impl Delegate {
         let Some(ui) = self.ivars().get() else { return };
         let view = ui.dashboard.borrow().view();
         unsafe {
+            // Titles follow the interface language, which can change at runtime.
+            for (control, name) in ui.tab_buttons.iter().zip(tabs()) {
+                let _: () = msg_send![&**control, setTitle: &*text(name)];
+            }
+            for (item, title) in ui.menu_items.iter().zip(menu_titles()) {
+                let _: () = msg_send![&**item, setTitle: &*text(title)];
+            }
             let _: () = msg_send![&*ui.heading, setStringValue: &*text(&view.heading)];
             if *ui.last_body.borrow() != view.body {
                 let _: () = msg_send![&*ui.body, setString: &*text(&view.body)];
@@ -223,13 +232,23 @@ impl Delegate {
     }
 }
 
+fn menu_titles() -> [&'static str; 2] {
+    [
+        tr!("Open NetPilot", "Mở NetPilot"),
+        tr!("Quit NetPilot", "Thoát NetPilot"),
+    ]
+}
+
 unsafe fn confirm(message: &str) -> bool {
     let alert: Allocated<AnyObject> = msg_send![class!(NSAlert), alloc];
     let alert: Retained<AnyObject> = msg_send![alert, init];
-    let _: () = msg_send![&*alert, setMessageText: &*text("Confirm action")];
+    let _: () =
+        msg_send![&*alert, setMessageText: &*text(tr!("Confirm action", "Xác nhận thao tác"))];
     let _: () = msg_send![&*alert, setInformativeText: &*text(message)];
-    let _: Retained<AnyObject> = msg_send![&*alert, addButtonWithTitle: &*text("Cancel")];
-    let _: Retained<AnyObject> = msg_send![&*alert, addButtonWithTitle: &*text("Continue")];
+    let _: Retained<AnyObject> =
+        msg_send![&*alert, addButtonWithTitle: &*text(tr!("Cancel", "Hủy"))];
+    let _: Retained<AnyObject> =
+        msg_send![&*alert, addButtonWithTitle: &*text(tr!("Continue", "Tiếp tục"))];
     let response: isize = msg_send![&*alert, runModal];
     response == 1001
 }
@@ -257,7 +276,8 @@ pub fn run(hidden: bool, smoke: bool) -> Result<(), String> {
         let _: () = msg_send![&*window, setDelegate: &*delegate];
         let _: () = msg_send![&*window, center];
         let content: Retained<AnyObject> = msg_send![&*window, contentView];
-        for (index, name) in TABS.iter().enumerate() {
+        let mut tab_buttons = Vec::new();
+        for (index, name) in tabs().iter().enumerate() {
             let button: Retained<AnyObject> = msg_send![class!(NSButton), buttonWithTitle: &*text(name), target: &*delegate, action: sel!(selectTab:)];
             let _: () = msg_send![&*button, setTag: index as isize];
             place(
@@ -266,9 +286,10 @@ pub fn run(hidden: bool, smoke: bool) -> Result<(), String> {
                 rect(16. + index as f64 * 122., 506., 118., 30.),
                 0,
             );
+            tab_buttons.push(button);
         }
         let heading: Retained<AnyObject> =
-            msg_send![class!(NSTextField), labelWithString: &*text("Overview")];
+            msg_send![class!(NSTextField), labelWithString: &*text(tabs()[0])];
         let font: Retained<AnyObject> = msg_send![class!(NSFont), boldSystemFontOfSize: 23.0f64];
         let _: () = msg_send![&*heading, setFont: &*font];
         place(&content, &heading, rect(18., 464., 724., 32.), 0);
@@ -303,14 +324,18 @@ pub fn run(hidden: bool, smoke: bool) -> Result<(), String> {
         let _: () = msg_send![&*status_button, setTitle: &*text("NetPilot")];
         let menu: Allocated<AnyObject> = msg_send![class!(NSMenu), alloc];
         let menu: Retained<AnyObject> = msg_send![menu, init];
-        for (title, action, key) in [
-            ("Open NetPilot", sel!(showWindow:), ""),
-            ("Quit NetPilot", sel!(quitNetPilot:), "q"),
-        ] {
+        let mut menu_items = Vec::new();
+        for (title, action, key) in menu_titles()
+            .into_iter()
+            .zip([sel!(showWindow:), sel!(quitNetPilot:)])
+            .zip(["", "q"])
+            .map(|((title, action), key)| (title, action, key))
+        {
             let item: Allocated<AnyObject> = msg_send![class!(NSMenuItem), alloc];
             let item: Retained<AnyObject> = msg_send![item, initWithTitle: &*text(title), action: action, keyEquivalent: &*text(key)];
             let _: () = msg_send![&*item, setTarget: &*delegate];
             let _: () = msg_send![&*menu, addItem: &*item];
+            menu_items.push(item);
         }
         let _: () = msg_send![&*status, setMenu: &*menu];
         let ui = Ui {
@@ -321,6 +346,8 @@ pub fn run(hidden: bool, smoke: bool) -> Result<(), String> {
             _status_item: status,
             heading,
             body,
+            tab_buttons,
+            menu_items,
             buttons,
             actions: RefCell::new(Vec::new()),
             last_body: RefCell::new(String::new()),

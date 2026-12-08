@@ -30,12 +30,13 @@ use windows_sys::Win32::{
     },
 };
 
-use super::view::{Action, Controller, TABS};
+use super::view::{language_name, tabs, Action, Controller};
 use crate::{
     diagnose::Level,
     engine::{Command, Snapshot, TaskKind},
+    i18n::tr,
     model::{Band, Kind, NetError},
-    settings::Mode,
+    settings::{Language, Mode},
     store::EventKind,
     sys::wide,
     updates,
@@ -46,6 +47,8 @@ const OPEN: u16 = 300;
 const QUIT: u16 = 301;
 const POLL_TIMER: usize = 1;
 const ANIM_TIMER: usize = 2;
+const POLL_VISIBLE_MS: u32 = 500;
+const POLL_HIDDEN_MS: u32 = 2000;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
 // ----- design tokens ---------------------------------------------------------------
@@ -104,14 +107,41 @@ const I_SYNC: char = '\u{E895}';
 const I_SHIELD: char = '\u{EA18}';
 
 const NAV_ICONS: [char; 6] = [I_HOME, I_WIFI, I_ETHERNET, I_HEALTH, I_HISTORY, I_SETTINGS];
-const SUBTITLES: [&str; 6] = [
-    "Live quality of your connection",
-    "Nearby access points, ranked by predicted speed",
-    "Network adapters and addresses",
-    "What is slowing your connection down, in plain words",
-    "Speed tests and everything NetPilot changed",
-    "Switching, startup and updates",
+/// Screenshot file names (`NETPILOT_CAPTURE`), the same in every language.
+const CAPTURE_NAMES: [&str; 6] = [
+    "overview",
+    "wifi",
+    "interfaces",
+    "diagnostics",
+    "history",
+    "settings",
 ];
+
+fn subtitles() -> [&'static str; 6] {
+    [
+        tr!(
+            "Live quality of your connection",
+            "Chất lượng kết nối theo thời gian thực"
+        ),
+        tr!(
+            "Nearby access points, ranked by predicted speed",
+            "Các điểm truy cập xung quanh, xếp theo tốc độ dự đoán"
+        ),
+        tr!("Network adapters and addresses", "Card mạng và địa chỉ"),
+        tr!(
+            "What is slowing your connection down, in plain words",
+            "Điều gì đang làm chậm kết nối, giải thích dễ hiểu"
+        ),
+        tr!(
+            "Speed tests and everything NetPilot changed",
+            "Các lần đo tốc độ và mọi thay đổi của NetPilot"
+        ),
+        tr!(
+            "Switching, language, startup and updates",
+            "Chuyển AP, ngôn ngữ, khởi động và cập nhật"
+        ),
+    ]
+}
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
@@ -593,6 +623,8 @@ struct App {
     capture: Option<std::path::PathBuf>,
     notice_id: u64,
     taskbar_created: u32,
+    /// Poll ticks since the window was hidden (memory is trimmed on a schedule).
+    hidden_ticks: u32,
 }
 
 impl App {
@@ -646,6 +678,7 @@ impl App {
                 .filter(|_| smoke),
             notice_id: 0,
             taskbar_created: RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
+            hidden_ticks: 0,
         };
         if !smoke {
             app.add_tray();
@@ -760,11 +793,26 @@ impl App {
     unsafe fn run(&mut self, action: Action) {
         if let Some(message) = self.controller.confirmation(action) {
             let (title, confirm) = match action {
-                Action::Speed => ("Run a speed test?", "Run test"),
-                Action::Find => ("Find the fastest access point?", "Start"),
-                Action::Connect(_) => ("Switch access point?", "Switch"),
-                Action::Install => ("Install the update?", "Install and restart"),
-                _ => ("Turn on automatic switching?", "Turn on"),
+                Action::Speed => (
+                    tr!("Run a speed test?", "Đo tốc độ?"),
+                    tr!("Run test", "Bắt đầu đo"),
+                ),
+                Action::Find => (
+                    tr!("Find the fastest access point?", "Tìm AP nhanh nhất?"),
+                    tr!("Start", "Bắt đầu"),
+                ),
+                Action::Connect(_) => (
+                    tr!("Switch access point?", "Chuyển AP?"),
+                    tr!("Switch", "Chuyển"),
+                ),
+                Action::Install => (
+                    tr!("Install the update?", "Cài đặt bản cập nhật?"),
+                    tr!("Install and restart", "Cài đặt và khởi động lại"),
+                ),
+                _ => (
+                    tr!("Turn on automatic switching?", "Bật tự động chuyển AP?"),
+                    tr!("Turn on", "Bật"),
+                ),
             };
             self.modal = Some(Modal {
                 title: title.into(),
@@ -823,9 +871,25 @@ impl App {
         self.visible = visible;
         self.controller.engine.send(Command::Visible(visible));
         ShowWindow(self.window, if visible { SW_RESTORE } else { SW_HIDE });
+        // Hidden: poll the engine less often and drop the back buffer (several
+        // MB at high DPI); it is rebuilt on the next paint.
+        SetTimer(
+            self.window,
+            POLL_TIMER,
+            if visible {
+                POLL_VISIBLE_MS
+            } else {
+                POLL_HIDDEN_MS
+            },
+            None,
+        );
+        self.hidden_ticks = 0;
         if visible {
             SetForegroundWindow(self.window);
             self.invalidate();
+        } else {
+            self.free_buffer();
+            self.zones = Vec::new();
         }
         self.update_animation();
     }
@@ -851,8 +915,11 @@ impl App {
         }
         if let Some(message) = self.controller.update_notice.take() {
             self.balloon(
-                "NetPilot update",
-                &format!("{message} Open Settings to install it."),
+                tr!("NetPilot update", "Cập nhật NetPilot"),
+                &format!(
+                    "{message} {}",
+                    tr!("Open Settings to install it.", "Mở Cài đặt để cài bản mới.")
+                ),
             );
         }
         if let Some(message) = self.controller.message.take() {
@@ -874,12 +941,21 @@ impl App {
         if changed && self.visible {
             self.invalidate();
         }
+        if self.visible {
+            self.hidden_ticks = 0;
+        } else {
+            // 10 s after hiding, then every 5 minutes.
+            self.hidden_ticks = self.hidden_ticks.wrapping_add(1);
+            if self.hidden_ticks == 5 || self.hidden_ticks % 150 == 0 {
+                crate::sys::trim_memory();
+            }
+        }
         self.update_animation();
     }
 
     /// `--smoke`: visit every page once; with NETPILOT_CAPTURE, save each frame.
     unsafe fn smoke_tick(&mut self) {
-        if self.smoke_step == TABS.len() {
+        if self.smoke_step == CAPTURE_NAMES.len() {
             // Last frame: the confirmation dialog over Overview.
             self.go(0);
             self.run(Action::Speed);
@@ -897,15 +973,15 @@ impl App {
             self.smoke_step += 1;
             return;
         }
-        if self.smoke_step > TABS.len() {
+        if self.smoke_step > CAPTURE_NAMES.len() {
             PostMessageW(self.window, WM_CLOSE, 0, 0);
             return;
         }
         self.go(self.smoke_step);
         self.score_shown = self.score_target();
         self.paint_buffer();
-        if let Some(dir) = &self.capture {
-            let name = TABS[self.smoke_step].to_ascii_lowercase().replace('-', "");
+        if let Some(dir) = self.capture.clone() {
+            let name = CAPTURE_NAMES[self.smoke_step];
             let path = dir.join(format!("{}-{name}.bmp", self.smoke_step + 1));
             save_bitmap(
                 self.buffer.0,
@@ -914,6 +990,20 @@ impl App {
                 self.buffer.3,
                 &path,
             );
+            // Long pages: also the end, so every row can be checked.
+            if self.max_scroll() > 0.0 {
+                self.scroll = self.max_scroll();
+                self.scroll_target = self.scroll;
+                self.paint_buffer();
+                let path = dir.join(format!("{}-{name}-end.bmp", self.smoke_step + 1));
+                save_bitmap(
+                    self.buffer.0,
+                    self.buffer.1,
+                    self.buffer.2,
+                    self.buffer.3,
+                    &path,
+                );
+            }
         }
         self.smoke_step += 1;
     }
@@ -927,14 +1017,14 @@ impl App {
             menu,
             MF_STRING,
             OPEN as usize,
-            wide("Open NetPilot").as_ptr(),
+            wide(tr!("Open NetPilot", "Mở NetPilot")).as_ptr(),
         );
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         AppendMenuW(
             menu,
             MF_STRING,
             QUIT as usize,
-            wide("Quit NetPilot").as_ptr(),
+            wide(tr!("Quit NetPilot", "Thoát NetPilot")).as_ptr(),
         );
         let mut point: POINT = mem::zeroed();
         GetCursorPos(&mut point);
@@ -967,8 +1057,11 @@ impl App {
             self.controller.engine.send(Command::Cancel);
             self.set_visible(true);
             self.toast(
-                "NetPilot is restoring your Wi-Fi after the test. Quit again when it finishes."
-                    .into(),
+                tr!(
+                    "NetPilot is restoring your Wi-Fi after the test. Quit again when it finishes.",
+                    "NetPilot đang khôi phục Wi-Fi sau khi đo. Hãy thoát lại khi hoàn tất."
+                )
+                .into(),
             );
             return;
         }
@@ -1234,6 +1327,52 @@ impl App {
         });
     }
 
+    /// Mutually exclusive choices in one pill; each cell is at least as wide
+    /// as its label needs. Returns the control's rectangle.
+    unsafe fn segmented(
+        &self,
+        p: &P,
+        z: &mut Vec<Zone>,
+        x: f32,
+        y: f32,
+        max_w: f32,
+        items: &[(&str, bool, Hit)],
+    ) -> R {
+        let n = items.len().max(1) as f32;
+        let widest = items
+            .iter()
+            .map(|item| p.width(item.0, self.fonts.body_bold))
+            .fold(0.0, f32::max);
+        let w = ((widest + p.d(36.0)) * n).max(p.d(360.0)).min(max_w);
+        let seg = R::new(x, y, w, p.d(40.0));
+        p.fill(seg, p.d(10.0), BG);
+        p.stroke(seg, p.d(10.0), BORDER, 1.0);
+        let cell_w = seg.w / n;
+        for (i, (label, selected, hit)) in items.iter().enumerate() {
+            let cell =
+                R::new(seg.x + cell_w * i as f32, seg.y, cell_w, seg.h).inset(p.d(3.0), p.d(3.0));
+            if *selected {
+                p.fill_gradient(cell, p.d(8.0), ACCENT, mix(ACCENT, ACCENT2, 0.55), false);
+            } else if self.is_hover(*hit) {
+                p.fill(cell, p.d(8.0), alpha(0xFFFFFFFF, 0x10));
+            }
+            p.centered(
+                label,
+                cell,
+                self.fonts.body_bold,
+                if *selected { 0xFFFFFFFF } else { TEXT2 },
+            );
+            if !selected {
+                z.push(Zone {
+                    r: cell,
+                    hit: *hit,
+                    content: true,
+                });
+            }
+        }
+        seg
+    }
+
     unsafe fn icon_badge(
         &self,
         p: &P,
@@ -1391,7 +1530,7 @@ impl App {
         let s = self.snapshot();
         let attention = s.findings.iter().filter(|f| f.level >= Level::Warn).count();
         let mut y = p.d(88.0);
-        for (i, name) in TABS.iter().enumerate() {
+        for (i, name) in tabs().iter().enumerate() {
             let item = R::new(p.d(12.0), y, r.w - p.d(24.0), p.d(42.0));
             let selected = self.controller.tab == i;
             let hover = self.is_hover(Hit::Nav(i));
@@ -1472,7 +1611,11 @@ impl App {
         p.circle(status.x + p.d(20.0), status.y + p.d(24.0), p.d(4.5), color);
         let network = network_name(s);
         p.label(
-            if online { "Online" } else { "Offline" },
+            if online {
+                tr!("Online", "Trực tuyến")
+            } else {
+                tr!("Offline", "Ngoại tuyến")
+            },
             R::new(
                 status.x + p.d(38.0),
                 status.y + p.d(12.0),
@@ -1516,7 +1659,7 @@ impl App {
                 ACCENT2,
             );
             p.label(
-                &format!("Update to {}", update.version),
+                &format!("{} {}", tr!("Update to", "Cập nhật lên"), update.version),
                 R::new(pill.x + p.d(40.0), pill.y, pill.w - p.d(48.0), pill.h),
                 self.fonts.body_bold,
                 TEXT,
@@ -1535,18 +1678,6 @@ impl App {
             p.fill(R::new(r.x, r.bottom() - 1.0, r.w, 1.0), 0.0, BORDER);
         }
         let tab = self.controller.tab;
-        p.label(
-            TABS[tab],
-            R::new(x, p.d(20.0), width * 0.6, p.d(36.0)),
-            self.fonts.h1,
-            TEXT,
-        );
-        p.label(
-            SUBTITLES[tab],
-            R::new(x, p.d(56.0), width * 0.6, p.d(20.0)),
-            self.fonts.body,
-            MUTED,
-        );
         // Page actions, right-aligned.
         let s = self.snapshot();
         let mut actions: Vec<(String, char, Style, Option<Hit>)> = Vec::new();
@@ -1558,9 +1689,9 @@ impl App {
                     .is_some_and(|t| t.kind == TaskKind::SpeedTest);
                 actions.push((
                     if running {
-                        "Testing…".into()
+                        tr!("Testing…", "Đang đo…").into()
                     } else {
-                        "Run speed test".into()
+                        tr!("Run speed test", "Đo tốc độ").into()
                     },
                     I_SPEED,
                     Style::Primary,
@@ -1570,9 +1701,9 @@ impl App {
             1 => {
                 actions.push((
                     if s.scanning {
-                        "Scanning…".into()
+                        tr!("Scanning…", "Đang quét…").into()
                     } else {
-                        "Scan".into()
+                        tr!("Scan", "Quét").into()
                     },
                     I_REFRESH,
                     Style::Secondary,
@@ -1580,7 +1711,7 @@ impl App {
                 ));
                 if crate::sys::can_switch() {
                     actions.push((
-                        "Find fastest".into(),
+                        tr!("Find fastest", "Tìm AP nhanh nhất").into(),
                         I_BOLT,
                         Style::Primary,
                         can_pilot(s).then_some(Hit::Act(Action::Find)),
@@ -1597,6 +1728,20 @@ impl App {
             self.button(p, z, b, label, Some(*icon), *style, *hit, false);
             right -= w + p.d(10.0);
         }
+        // Title and subtitle use the space the actions leave.
+        let text_w = (right - x - p.d(14.0)).max(p.d(160.0));
+        p.label(
+            tabs()[tab],
+            R::new(x, p.d(20.0), text_w, p.d(36.0)),
+            self.fonts.h1,
+            TEXT,
+        );
+        p.label(
+            subtitles()[tab],
+            R::new(x, p.d(56.0), text_w, p.d(20.0)),
+            self.fonts.body,
+            MUTED,
+        );
     }
 
     unsafe fn scrollbar(&self, p: &P, z: &mut Vec<Zone>) {
@@ -1695,7 +1840,8 @@ impl App {
         );
         let bh = p.d(40.0);
         let ok_w = self.button_width(p, &modal.confirm, None);
-        let cancel_w = self.button_width(p, "Cancel", None);
+        let cancel_label = tr!("Cancel", "Hủy");
+        let cancel_w = self.button_width(p, cancel_label, None);
         let by = r.bottom() - bh - p.d(24.0);
         let ok = R::new(r.right() - p.d(28.0) - ok_w, by, ok_w, bh);
         self.button(
@@ -1713,7 +1859,7 @@ impl App {
             p,
             z,
             cancel,
-            "Cancel",
+            cancel_label,
             None,
             Style::Secondary,
             Some(Hit::ModalCancel),
@@ -1740,7 +1886,9 @@ impl App {
         p.stroke(r, p.d(14.0), alpha(ACCENT, 0x55), 1.0);
         self.spinner(p, r.x + p.d(30.0), r.y + r.h / 2.0, p.d(10.0), ACCENT2);
         let cancel = s.task.as_ref().is_some_and(|t| t.kind != TaskKind::Switch) && !installing;
-        let text_w = r.w - p.d(60.0) - if cancel { p.d(110.0) } else { 0.0 };
+        let cancel_label = tr!("Cancel", "Hủy");
+        let cancel_w = self.button_width(p, cancel_label, None).max(p.d(92.0));
+        let text_w = r.w - p.d(60.0) - if cancel { cancel_w + p.d(18.0) } else { 0.0 };
         p.label(
             &text.replace('\n', " "),
             R::new(r.x + p.d(54.0), r.y, text_w, r.h),
@@ -1749,16 +1897,16 @@ impl App {
         );
         if cancel {
             let b = R::new(
-                r.right() - p.d(106.0),
+                r.right() - p.d(14.0) - cancel_w,
                 r.y + p.d(12.0),
-                p.d(92.0),
+                cancel_w,
                 p.d(36.0),
             );
             self.button(
                 p,
                 z,
                 b,
-                "Cancel",
+                cancel_label,
                 None,
                 Style::Secondary,
                 Some(Hit::Act(Action::Cancel)),
@@ -1810,7 +1958,7 @@ impl App {
         );
         let verdict = value
             .map(|v| quality_word(v as f64))
-            .unwrap_or("Measuring…");
+            .unwrap_or(tr!("Measuring…", "Đang đo…"));
         p.centered(
             verdict,
             R::new(cx - radius, cy + p.d(18.0), radius * 2.0, p.d(20.0)),
@@ -1818,7 +1966,7 @@ impl App {
             value.map(|v| score_color(v as f64)).unwrap_or(MUTED),
         );
         p.centered(
-            "QUALITY",
+            tr!("QUALITY", "CHẤT LƯỢNG"),
             R::new(cx - radius, cy + radius - p.d(8.0), radius * 2.0, p.d(18.0)),
             self.fonts.caption,
             DIM,
@@ -1828,11 +1976,13 @@ impl App {
         let tw = hero.right() - tx - p.d(28.0);
         let kind = s.primary().map(|a| a.kind);
         let caption = match (kind, &s.link) {
-            (Some(Kind::Wifi), _) | (None, Some(_)) => "CONNECTED TO WI-FI",
-            (Some(Kind::Ethernet), _) => "CONNECTED BY ETHERNET",
-            (Some(Kind::Vpn), _) => "CONNECTED THROUGH A VPN",
-            (Some(_), _) => "CONNECTED",
-            (None, None) => "NOT CONNECTED",
+            (Some(Kind::Wifi), _) | (None, Some(_)) => {
+                tr!("CONNECTED TO WI-FI", "ĐÃ KẾT NỐI WI-FI")
+            }
+            (Some(Kind::Ethernet), _) => tr!("CONNECTED BY ETHERNET", "KẾT NỐI QUA ETHERNET"),
+            (Some(Kind::Vpn), _) => tr!("CONNECTED THROUGH A VPN", "KẾT NỐI QUA VPN"),
+            (Some(_), _) => tr!("CONNECTED", "ĐÃ KẾT NỐI"),
+            (None, None) => tr!("NOT CONNECTED", "CHƯA KẾT NỐI"),
         };
         p.label(
             caption,
@@ -1850,7 +2000,7 @@ impl App {
         if let Some(l) = &s.link {
             let channel = l
                 .channel
-                .map(|c| format!("Channel {c}"))
+                .map(|c| format!("{} {c}", tr!("Channel", "Kênh")))
                 .unwrap_or_default();
             self.chips(
                 p,
@@ -1876,17 +2026,24 @@ impl App {
             let rssi = l
                 .rssi
                 .map(|r| format!("{r} dBm"))
-                .unwrap_or_else(|| "Signal hidden".into());
+                .unwrap_or_else(|| tr!("Signal hidden", "Không rõ tín hiệu").into());
+            let rssi_w = p.width(&rssi, self.fonts.body_bold);
             p.label(
                 &rssi,
-                R::new(tx + p.d(28.0), chip_y, p.d(110.0), p.d(26.0)),
+                R::new(tx + p.d(28.0), chip_y, rssi_w + p.d(4.0), p.d(26.0)),
                 self.fonts.body_bold,
                 TEXT,
             );
-            let rate = format!("Link {} ↓  {} ↑", mbps(l.rx_mbps), mbps(l.tx_mbps));
+            let rate = format!(
+                "{} {} ↓  {} ↑",
+                tr!("Link", "Liên kết"),
+                mbps(l.rx_mbps),
+                mbps(l.tx_mbps)
+            );
+            let rate_x = p.d(140.0).max(p.d(48.0) + rssi_w);
             p.label(
                 &rate,
-                R::new(tx + p.d(140.0), chip_y, tw - p.d(140.0), p.d(26.0)),
+                R::new(tx + rate_x, chip_y, tw - rate_x, p.d(26.0)),
                 self.fonts.body,
                 TEXT2,
             );
@@ -1920,7 +2077,12 @@ impl App {
                 ACCENT2,
             );
             let pilot = match &s.block {
-                Some(b) => format!("{} · switching paused: {}", s.pilot, b.label()),
+                Some(b) => format!(
+                    "{} · {} {}",
+                    s.pilot,
+                    tr!("switching paused:", "tạm dừng chuyển AP:"),
+                    b.label()
+                ),
                 None => s.pilot.clone(),
             };
             p.label(
@@ -1934,59 +2096,72 @@ impl App {
 
         // Metric tiles.
         let traffic = format!(
-            "↑ {} Mbit/s up",
+            "↑ {} Mbit/s {}",
             s.tx_bps
                 .map(|x| fmt_num(x / 1e6))
-                .unwrap_or_else(|| "—".into())
+                .unwrap_or_else(|| "—".into()),
+            tr!("up", "tải lên")
         );
         let tiles: [(char, &str, String, &str, Option<u32>, String); 6] = [
             (
                 I_GLOBE,
-                "Internet latency",
+                tr!("Internet latency", "Độ trễ Internet"),
                 ms_num(s.internet_ms),
                 "ms",
                 s.internet_ms.map(|v| grade(v, 40.0, 100.0)),
-                "Round trip to 1.1.1.1 and 8.8.8.8".into(),
+                tr!(
+                    "Round trip to 1.1.1.1 and 8.8.8.8",
+                    "Thời gian khứ hồi tới 1.1.1.1 và 8.8.8.8"
+                )
+                .into(),
             ),
             (
                 I_ROUTER,
-                "Router latency",
+                tr!("Router latency", "Độ trễ router"),
                 ms_num(s.gateway_ms),
                 "ms",
                 s.gateway_ms.map(|v| grade(v, 5.0, 20.0)),
                 s.gateway
                     .map(|g| format!("Gateway {g}"))
-                    .unwrap_or_else(|| "No gateway".into()),
+                    .unwrap_or_else(|| tr!("No gateway", "Không có gateway").into()),
             ),
             (
                 I_PULSE,
-                "Jitter",
+                tr!("Jitter", "Độ dao động"),
                 ms_num(s.jitter_ms),
                 "ms",
                 s.jitter_ms.map(|v| grade(v, 10.0, 30.0)),
-                "How much latency varies".into(),
+                tr!(
+                    "How much latency varies",
+                    "Mức dao động của độ trễ (jitter)"
+                )
+                .into(),
             ),
             (
                 I_DNS,
-                "DNS lookup",
+                tr!("DNS lookup", "Phân giải DNS"),
                 ms_num(s.dns_ms),
                 "ms",
                 s.dns_ms.map(|v| grade(v, 60.0, 200.0)),
-                "Time to resolve a name".into(),
+                tr!("Time to resolve a name", "Thời gian phân giải tên miền").into(),
             ),
             (
                 I_LOSS,
-                "Packet loss",
+                tr!("Packet loss", "Mất gói"),
                 s.loss_pct
                     .map(|v| format!("{v:.0}"))
                     .unwrap_or_else(|| "—".into()),
                 "%",
                 s.loss_pct.map(|v| grade(v, 0.5, 3.0)),
-                "Probes that got no answer".into(),
+                tr!(
+                    "Probes that got no answer",
+                    "Gói thăm dò không nhận được phản hồi"
+                )
+                .into(),
             ),
             (
                 I_TRAFFIC,
-                "Download now",
+                tr!("Download now", "Tải xuống hiện tại"),
                 s.rx_bps
                     .map(|x| fmt_num(x / 1e6))
                     .unwrap_or_else(|| "—".into()),
@@ -2067,9 +2242,12 @@ impl App {
                 chart.w - p.d(44.0),
                 0.0,
             ),
-            "Connection quality",
+            tr!("Connection quality", "Chất lượng kết nối"),
             &if span > 0 {
-                format!("Last {}", duration(span))
+                tr!(
+                    format!("Last {}", duration(span)),
+                    format!("{} gần nhất", duration(span))
+                )
             } else {
                 String::new()
             },
@@ -2127,7 +2305,12 @@ impl App {
                 p.circle(last.X, last.Y, p.d(3.5), ACCENT2);
             }
         } else {
-            p.centered("Collecting measurements…", plot, self.fonts.body, MUTED);
+            p.centered(
+                tr!("Collecting measurements…", "Đang thu thập số liệu…"),
+                plot,
+                self.fonts.body,
+                MUTED,
+            );
         }
         y = chart.bottom() + gap;
 
@@ -2148,7 +2331,7 @@ impl App {
                     }
                 )
             })
-            .unwrap_or_else(|| "Not run yet".into());
+            .unwrap_or_else(|| tr!("Not run yet", "Chưa đo lần nào").into());
         self.section_title(
             p,
             R::new(
@@ -2157,21 +2340,21 @@ impl App {
                 card.w - p.d(44.0),
                 0.0,
             ),
-            "Speed test",
+            tr!("Speed test", "Đo tốc độ"),
             &detail,
         );
         let col_w = (card.w - p.d(44.0)) / 3.0;
         let speeds = [
             (
                 I_DOWN,
-                "Download",
+                tr!("Download", "Tải xuống"),
                 last.and_then(|t| t.down_mbps).map(fmt_num),
                 "Mbit/s",
                 ACCENT2,
             ),
             (
                 I_UP,
-                "Upload",
+                tr!("Upload", "Tải lên"),
                 last.and_then(|t| t.up_mbps).map(fmt_num),
                 "Mbit/s",
                 VIOLET,
@@ -2226,7 +2409,10 @@ impl App {
         }
         if last.is_none() {
             p.label(
-                "Measures download and upload against Cloudflare. It uses roughly 100–500 MB.",
+                tr!(
+                    "Measures download and upload against Cloudflare. It uses roughly 100–500 MB.",
+                    "Đo tốc độ tải xuống và tải lên với Cloudflare, dùng khoảng 100–500 MB dữ liệu."
+                ),
                 R::new(
                     card.x + p.d(22.0),
                     card.bottom() - p.d(34.0),
@@ -2260,7 +2446,7 @@ impl App {
             self.fonts.icon_big,
         );
         let pilot = if s.pilot.is_empty() {
-            "Watching your connection".to_string()
+            tr!("Watching your connection", "Đang theo dõi kết nối").to_string()
         } else {
             s.pilot.clone()
         };
@@ -2276,20 +2462,24 @@ impl App {
             TEXT,
         );
         let mode = match s.settings.mode {
-            Mode::Watch => "Watch mode",
-            Mode::Suggest => "Suggest mode",
-            Mode::Auto => "Auto mode",
+            Mode::Watch => tr!("Watch mode", "Chế độ Theo dõi"),
+            Mode::Suggest => tr!("Suggest mode", "Chế độ Gợi ý"),
+            Mode::Auto => tr!("Auto mode", "Chế độ Tự động"),
         };
         let scanned = s
             .scan_at
-            .map(|t| format!("Scanned {}", ago(t)))
+            .map(|t| format!("{} {}", tr!("Scanned", "Đã quét"), ago(t)))
             .unwrap_or_default();
         let block = s
             .block
             .as_ref()
-            .map(|b| format!("Paused: {}", b.label()))
+            .map(|b| format!("{} {}", tr!("Paused:", "Tạm dừng:"), b.label()))
             .unwrap_or_default();
-        let count = format!("{} access points", s.ranked.len());
+        let count = format!(
+            "{} {}",
+            s.ranked.len(),
+            tr!("access points", "điểm truy cập")
+        );
         self.chips(
             p,
             status.x + p.d(78.0),
@@ -2320,7 +2510,7 @@ impl App {
                 TEXT,
             );
             if *e == NetError::Location {
-                let label = "Open Location settings";
+                let label = tr!("Open Location settings", "Mở cài đặt Vị trí");
                 let w = self.button_width(p, label, Some(I_LOCATION));
                 self.button(
                     p,
@@ -2357,7 +2547,10 @@ impl App {
                 self.fonts.icon_big,
             );
             p.label(
-                "A faster access point is in range",
+                tr!(
+                    "A faster access point is in range",
+                    "Có AP nhanh hơn ở gần bạn"
+                ),
                 R::new(
                     r.x + p.d(76.0),
                     r.y + p.d(18.0),
@@ -2368,9 +2561,10 @@ impl App {
                 TEXT,
             );
             let mut why = format!(
-                "{} · {} · predicted {:.0}/100",
+                "{} · {} · {} {:.0}/100",
                 ap_name(&c.bss.ssid),
                 c.bss.band.label(),
+                tr!("predicted", "dự đoán"),
                 c.prediction.score
             );
             if !c.reasons.is_empty() {
@@ -2397,7 +2591,7 @@ impl App {
                     p.d(112.0),
                     p.d(40.0),
                 ),
-                "Switch",
+                tr!("Switch", "Chuyển"),
                 None,
                 Style::Primary,
                 enabled.then_some(Hit::Act(Action::Connect(c.bss.bssid))),
@@ -2414,8 +2608,8 @@ impl App {
             self.section_title(
                 p,
                 R::new(r.x + p.d(22.0), r.y + p.d(18.0), r.w - p.d(44.0), 0.0),
-                "Find fastest results",
-                "Measured download speed",
+                tr!("Find fastest results", "Kết quả tìm AP nhanh nhất"),
+                tr!("Measured download speed", "Tốc độ tải xuống đo được"),
             );
             let best = s
                 .trials
@@ -2499,18 +2693,19 @@ impl App {
                 list.w - p.d(44.0),
                 0.0,
             ),
-            "Nearby access points",
-            "Ranked by predicted speed",
+            tr!("Nearby access points", "Điểm truy cập xung quanh"),
+            tr!("Ranked by predicted speed", "Xếp theo tốc độ dự đoán"),
         );
         let inner = list.inset(p.d(22.0), 0.0);
-        let switching = can_pilot(s);
+        let joining = can_join(s);
         let cols = [0.0, 0.40, 0.52, 0.62, 0.79];
         let cx = |i: usize| inner.x + inner.w * cols[i];
         let head_y = list.y + p.d(58.0);
-        for (i, h) in ["NETWORK", "BAND", "SIGNAL", "PREDICTED", "STATUS"]
-            .iter()
-            .enumerate()
-        {
+        let heads = tr!(
+            ["NETWORK", "BAND", "SIGNAL", "PREDICTED", "STATUS"],
+            ["MẠNG", "BĂNG TẦN", "TÍN HIỆU", "DỰ ĐOÁN", "TRẠNG THÁI"]
+        );
+        for (i, h) in heads.iter().enumerate() {
             p.label(
                 h,
                 R::new(cx(i), head_y, p.d(120.0), p.d(20.0)),
@@ -2521,9 +2716,12 @@ impl App {
         if s.ranked.is_empty() {
             p.centered(
                 if s.scanning {
-                    "Scanning…"
+                    tr!("Scanning…", "Đang quét…")
                 } else {
-                    "No access points yet. Select Scan."
+                    tr!(
+                        "No access points yet. Select Scan.",
+                        "Chưa có điểm truy cập nào. Hãy bấm Quét."
+                    )
                 },
                 R::new(inner.x, head_y + p.d(28.0), inner.w, row_h),
                 self.fonts.body,
@@ -2564,7 +2762,7 @@ impl App {
             );
             let mut sub = c.bss.bssid.masked();
             if let Some(ch) = c.bss.channel {
-                sub = format!("{sub} · Ch {ch}");
+                sub = format!("{sub} · {} {ch}", tr!("Ch", "Kênh"));
             }
             if c.bss.width > 0 {
                 sub = format!("{sub} · {} MHz", c.bss.width);
@@ -2606,18 +2804,16 @@ impl App {
                 self.fonts.body_bold,
                 TEXT,
             );
-            let show_button = switching && c.eligible && !c.current;
+            let show_button = joining && c.joinable;
+            let view_only = tr!("View only", "Chỉ xem");
             let (state, color) = if c.current {
-                ("Connected".to_string(), GOOD)
+                (tr!("Connected", "Đang kết nối").to_string(), GOOD)
             } else if !crate::sys::can_switch() {
-                ("View only".to_string(), MUTED)
+                (view_only.to_string(), MUTED)
             } else if c.eligible {
-                ("Saved".to_string(), ACCENT)
+                (tr!("Saved", "Đã lưu").to_string(), ACCENT)
             } else {
-                (
-                    c.why_not.clone().unwrap_or_else(|| "View only".into()),
-                    MUTED,
-                )
+                (c.why_not.clone().unwrap_or_else(|| view_only.into()), MUTED)
             };
             if color == MUTED {
                 let w = inner.right() - cx(4) - if show_button { p.d(100.0) } else { 0.0 };
@@ -2631,17 +2827,14 @@ impl App {
                 self.chip(p, cx(4), ry + p.d(16.0), &state, color);
             }
             if show_button {
-                let b = R::new(
-                    inner.right() - p.d(92.0),
-                    ry + p.d(10.0),
-                    p.d(92.0),
-                    p.d(36.0),
-                );
+                let label = tr!("Connect", "Kết nối");
+                let bw = self.button_width(p, label, None).max(p.d(92.0));
+                let b = R::new(inner.right() - bw, ry + p.d(10.0), bw, p.d(36.0));
                 self.button(
                     p,
                     z,
                     b,
-                    "Connect",
+                    label,
                     None,
                     Style::Secondary,
                     Some(Hit::Act(Action::Connect(c.bss.bssid))),
@@ -2651,7 +2844,7 @@ impl App {
         }
         y = list.bottom();
         if !crate::sys::can_switch() {
-            p.label("macOS decides which access point to join. NetPilot ranks them and monitors the connection.", R::new(area.x, y + p.d(10.0), area.w, p.d(22.0)), self.fonts.small, MUTED);
+            p.label(tr!("macOS decides which access point to join. NetPilot ranks them and monitors the connection.", "macOS tự chọn AP để kết nối. NetPilot xếp hạng các AP và theo dõi kết nối."), R::new(area.x, y + p.d(10.0), area.w, p.d(22.0)), self.fonts.small, MUTED);
             y += p.d(32.0);
         }
         y - area.y
@@ -2660,7 +2853,14 @@ impl App {
     unsafe fn interfaces(&self, p: &P, _z: &mut Vec<Zone>, area: R) -> f32 {
         let s = self.snapshot();
         if s.adapters.is_empty() {
-            return self.empty_state(p, area, I_ETHERNET, "Reading network adapters…", "", true);
+            return self.empty_state(
+                p,
+                area,
+                I_ETHERNET,
+                tr!("Reading network adapters…", "Đang đọc card mạng…"),
+                "",
+                true,
+            );
         }
         let mut adapters: Vec<_> = s.adapters.iter().collect();
         adapters.sort_by_key(|a| (!a.primary, !a.up));
@@ -2689,18 +2889,21 @@ impl App {
                 ));
                 rows.push((
                     "IPv6",
-                    format!("{} address{}", a.ipv6, if a.ipv6 == 1 { "" } else { "es" }),
+                    tr!(
+                        format!("{} address{}", a.ipv6, if a.ipv6 == 1 { "" } else { "es" }),
+                        format!("{} địa chỉ", a.ipv6)
+                    ),
                 ));
                 rows.push(("Router", join(&a.gateways)));
                 rows.push(("DNS", join(&a.dns)));
                 if let Some(bps) = a.link_bps {
                     rows.push((
-                        "Link speed",
+                        tr!("Link speed", "Tốc độ liên kết"),
                         format!("{} Mbit/s", fmt_num(bps as f64 / 1e6)),
                     ));
                 }
                 rows.push((
-                    "Traffic",
+                    tr!("Traffic", "Lưu lượng"),
                     format!("↓ {}   ↑ {}", bytes(a.rx_bytes), bytes(a.tx_bytes)),
                 ));
             }
@@ -2725,12 +2928,27 @@ impl App {
                 color,
                 self.fonts.icon_big,
             );
+            let mut chips: Vec<(&str, u32)> = vec![(
+                if a.up {
+                    tr!("Up", "Hoạt động")
+                } else {
+                    tr!("Down", "Ngắt")
+                },
+                if a.up { GOOD } else { MUTED },
+            )];
+            if a.primary {
+                chips.insert(0, (tr!("Default route", "Tuyến mặc định"), ACCENT));
+            }
+            let total: f32 = chips
+                .iter()
+                .map(|c| p.width(c.0, self.fonts.small_bold) + p.d(26.0))
+                .sum();
             p.label(
                 &a.name,
                 R::new(
                     r.x + p.d(76.0),
                     r.y + p.d(22.0),
-                    r.w - p.d(260.0),
+                    (r.w - p.d(104.0) - total).max(p.d(80.0)),
                     p.d(26.0),
                 ),
                 self.fonts.body_bold,
@@ -2742,17 +2960,6 @@ impl App {
                 self.fonts.small,
                 MUTED,
             );
-            let mut chips: Vec<(&str, u32)> = vec![(
-                if a.up { "Up" } else { "Down" },
-                if a.up { GOOD } else { MUTED },
-            )];
-            if a.primary {
-                chips.insert(0, ("Default route", ACCENT));
-            }
-            let total: f32 = chips
-                .iter()
-                .map(|c| p.width(c.0, self.fonts.small_bold) + p.d(26.0))
-                .sum();
             self.chips(p, r.right() - p.d(14.0) - total, r.y + p.d(22.0), &chips);
             for (i, (k, v)) in rows.iter().enumerate() {
                 let ry = r.y + p.d(88.0) + i as f32 * p.d(34.0);
@@ -2786,8 +2993,11 @@ impl App {
                 p,
                 area,
                 I_HEALTH,
-                "Collecting evidence…",
-                "NetPilot needs a minute of measurements before it draws conclusions.",
+                tr!("Collecting evidence…", "Đang thu thập dữ liệu…"),
+                tr!(
+                    "NetPilot needs a minute of measurements before it draws conclusions.",
+                    "NetPilot cần khoảng một phút đo đạc trước khi đưa ra kết luận."
+                ),
                 true,
             );
         }
@@ -2802,8 +3012,14 @@ impl App {
                 Level::Bad => (I_ERROR, BAD),
             };
             let evidence_h = p.height(&f.evidence, text_w, self.fonts.body);
-            let advice_h = p.height(&f.advice, text_w - p.d(28.0), self.fonts.body);
-            let h = p.d(78.0) + evidence_h + advice_h;
+            // Findings such as "looks healthy" carry no advice: no bulb, no space.
+            let advice = f.advice.trim();
+            let advice_h = if advice.is_empty() {
+                0.0
+            } else {
+                p.height(advice, text_w - p.d(28.0), self.fonts.body) + p.d(8.0)
+            };
+            let h = p.d(70.0) + evidence_h + advice_h;
             let r = R::new(area.x, y, area.w, h);
             self.card(p, r);
             p.fill(
@@ -2821,20 +3037,23 @@ impl App {
                 self.fonts.icon,
             );
             let tx = r.x + p.d(80.0);
-            let conf = format!("{}% confident", f.confidence);
+            let conf = tr!(
+                format!("{}% confident", f.confidence),
+                format!("Tin cậy {}%", f.confidence)
+            );
             let conf_w = p.width(&conf, self.fonts.small_bold) + p.d(18.0);
+            let level_w = p.width(f.level.label(), self.fonts.small_bold) + p.d(18.0);
             p.label(
                 &f.title,
                 R::new(
                     tx,
                     r.y + p.d(24.0),
-                    r.right() - tx - conf_w - p.d(140.0),
+                    r.right() - tx - p.d(22.0) - conf_w - level_w - p.d(24.0),
                     p.d(26.0),
                 ),
                 self.fonts.body_bold,
                 TEXT,
             );
-            let level_w = p.width(f.level.label(), self.fonts.small_bold) + p.d(18.0);
             self.chip(
                 p,
                 r.right() - p.d(22.0) - conf_w - level_w - p.d(8.0),
@@ -2855,19 +3074,21 @@ impl App {
                 self.fonts.body,
                 TEXT2,
             );
-            let ay = r.y + p.d(64.0) + evidence_h;
-            p.glyph(
-                I_BULB,
-                R::new(tx, ay, p.d(18.0), p.d(20.0)),
-                self.fonts.icon_small,
-                WARN,
-            );
-            p.paragraph(
-                &f.advice,
-                R::new(tx + p.d(28.0), ay, text_w - p.d(28.0), advice_h + p.d(4.0)),
-                self.fonts.body,
-                TEXT,
-            );
+            if !advice.is_empty() {
+                let ay = r.y + p.d(64.0) + evidence_h;
+                p.glyph(
+                    I_BULB,
+                    R::new(tx, ay, p.d(18.0), p.d(20.0)),
+                    self.fonts.icon_small,
+                    WARN,
+                );
+                p.paragraph(
+                    advice,
+                    R::new(tx + p.d(28.0), ay, text_w - p.d(28.0), advice_h),
+                    self.fonts.body,
+                    TEXT,
+                );
+            }
             y = r.bottom() + gap;
         }
         y - gap - area.y
@@ -2885,17 +3106,28 @@ impl App {
         self.section_title(
             p,
             R::new(r.x + p.d(22.0), r.y + p.d(18.0), r.w - p.d(44.0), 0.0),
-            "Speed tests",
-            &format!("{} saved", s.speeds.len()),
+            tr!("Speed tests", "Các lần đo tốc độ"),
+            &tr!(
+                format!("{} saved", s.speeds.len()),
+                format!("Đã lưu {}", s.speeds.len())
+            ),
         );
         let inner = r.inset(p.d(22.0), 0.0);
         let cols = [0.0, 0.20, 0.42, 0.56, 0.72, 0.88];
         let cx = |i: usize| inner.x + inner.w * cols[i];
         let head = r.y + p.d(56.0);
-        for (i, h) in ["WHEN", "NETWORK", "BAND", "DOWNLOAD", "UPLOAD", "PING"]
-            .iter()
-            .enumerate()
-        {
+        let heads = tr!(
+            ["WHEN", "NETWORK", "BAND", "DOWNLOAD", "UPLOAD", "PING"],
+            [
+                "THỜI GIAN",
+                "MẠNG",
+                "BĂNG TẦN",
+                "TẢI XUỐNG",
+                "TẢI LÊN",
+                "PING"
+            ]
+        );
+        for (i, h) in heads.iter().enumerate() {
             p.label(
                 h,
                 R::new(cx(i), head, p.d(120.0), p.d(20.0)),
@@ -2905,7 +3137,10 @@ impl App {
         }
         if s.speeds.is_empty() {
             p.label(
-                "No speed tests yet. Run one from Overview.",
+                tr!(
+                    "No speed tests yet. Run one from Overview.",
+                    "Chưa có lần đo nào. Hãy đo tại trang Tổng quan."
+                ),
                 R::new(inner.x, head + p.d(26.0), inner.w, row_h),
                 self.fonts.body,
                 MUTED,
@@ -2961,12 +3196,15 @@ impl App {
         self.section_title(
             p,
             R::new(r.x + p.d(22.0), r.y + p.d(18.0), r.w - p.d(44.0), 0.0),
-            "Activity",
+            tr!("Activity", "Hoạt động"),
             "",
         );
         if s.events.is_empty() {
             p.label(
-                "Speed tests, suggestions and Wi-Fi changes will appear here.",
+                tr!(
+                    "Speed tests, suggestions and Wi-Fi changes will appear here.",
+                    "Các lần đo tốc độ, gợi ý và thay đổi Wi-Fi sẽ hiện ở đây."
+                ),
                 R::new(r.x + p.d(22.0), r.y + p.d(56.0), r.w - p.d(44.0), p.d(24.0)),
                 self.fonts.body,
                 MUTED,
@@ -3056,63 +3294,105 @@ impl App {
                 }
             };
 
+        // Language.
+        let r = R::new(area.x, y, area.w, p.d(150.0));
+        self.card(p, r);
+        self.section_title(
+            p,
+            R::new(r.x + p.d(22.0), r.y + p.d(18.0), r.w - p.d(44.0), 0.0),
+            tr!("Language", "Ngôn ngữ"),
+            // The other language's word, for anyone who cannot read this one.
+            tr!("Ngôn ngữ", "Language"),
+        );
+        let languages: Vec<(&str, bool, Hit)> =
+            [Language::System, Language::English, Language::Vietnamese]
+                .into_iter()
+                .map(|language| {
+                    (
+                        language_name(language),
+                        s.settings.language == language,
+                        Hit::Act(Action::Language(language)),
+                    )
+                })
+                .collect();
+        self.segmented(
+            p,
+            z,
+            r.x + p.d(22.0),
+            r.y + p.d(56.0),
+            r.w - p.d(44.0),
+            &languages,
+        );
+        p.label(
+            if cfg!(windows) {
+                tr!(
+                    "System follows the Windows display language.",
+                    "Hệ thống: dùng theo ngôn ngữ hiển thị của Windows."
+                )
+            } else {
+                tr!(
+                    "System follows the language of your computer.",
+                    "Hệ thống: dùng theo ngôn ngữ của máy tính."
+                )
+            },
+            R::new(
+                r.x + p.d(22.0),
+                r.y + p.d(108.0),
+                r.w - p.d(44.0),
+                p.d(22.0),
+            ),
+            self.fonts.small,
+            MUTED,
+        );
+        y = r.bottom() + gap;
+
         if crate::sys::can_switch() {
             let r = R::new(area.x, y, area.w, p.d(178.0) + row_h * 3.0);
             self.card(p, r);
             self.section_title(
                 p,
                 R::new(r.x + p.d(22.0), r.y + p.d(18.0), r.w - p.d(44.0), 0.0),
-                "Wi-Fi switching",
+                tr!("Wi-Fi switching", "Chuyển đổi Wi-Fi"),
                 "",
             );
-            let seg = R::new(
+            let modes: Vec<(&str, bool, Hit)> = [
+                (Mode::Watch, tr!("Watch", "Theo dõi")),
+                (Mode::Suggest, tr!("Suggest", "Gợi ý")),
+                (Mode::Auto, tr!("Auto", "Tự động")),
+            ]
+            .into_iter()
+            .map(|(mode, label)| {
+                (
+                    label,
+                    s.settings.mode == mode,
+                    Hit::Act(Action::SetMode(mode)),
+                )
+            })
+            .collect();
+            self.segmented(
+                p,
+                z,
                 r.x + p.d(22.0),
                 r.y + p.d(56.0),
-                p.d(360.0).min(r.w - p.d(44.0)),
-                p.d(40.0),
+                r.w - p.d(44.0),
+                &modes,
             );
-            p.fill(seg, p.d(10.0), BG);
-            p.stroke(seg, p.d(10.0), BORDER, 1.0);
-            let modes = [
-                (Mode::Watch, "Watch"),
-                (Mode::Suggest, "Suggest"),
-                (Mode::Auto, "Auto"),
-            ];
-            let seg_w = seg.w / 3.0;
-            for (i, (mode, label)) in modes.iter().enumerate() {
-                let cell =
-                    R::new(seg.x + seg_w * i as f32, seg.y, seg_w, seg.h).inset(p.d(3.0), p.d(3.0));
-                let selected = s.settings.mode == *mode;
-                let hit = Hit::Act(Action::SetMode(*mode));
-                if selected {
-                    p.fill_gradient(cell, p.d(8.0), ACCENT, mix(ACCENT, ACCENT2, 0.55), false);
-                } else if self.is_hover(hit) {
-                    p.fill(cell, p.d(8.0), alpha(0xFFFFFFFF, 0x10));
-                }
-                p.centered(
-                    label,
-                    cell,
-                    self.fonts.body_bold,
-                    if selected { 0xFFFFFFFF } else { TEXT2 },
-                );
-                if !selected {
-                    z.push(Zone {
-                        r: cell,
-                        hit,
-                        content: true,
-                    });
-                }
-            }
             let explain = match s.settings.mode {
-                Mode::Watch => "Only measure. NetPilot never suggests or changes access points.".to_string(),
-                Mode::Suggest => "Notify you when a clearly faster access point is in range. You decide whether to switch.".to_string(),
-                Mode::Auto => format!(
-                    "Switch automatically on {}, verify the result and roll back if it is not faster.",
-                    s.settings.auto_profile.as_deref().unwrap_or("the approved network")
+                Mode::Watch => tr!(
+                    "Only measure. NetPilot never suggests or changes access points.",
+                    "Chỉ đo đạc. NetPilot không bao giờ gợi ý hay đổi AP."
+                ),
+                Mode::Suggest => tr!(
+                    "Notify you when a clearly faster access point is in range. You decide whether to switch.",
+                    "Báo cho bạn khi có AP nhanh hơn rõ rệt ở gần. Bạn quyết định có chuyển hay không."
+                ),
+                Mode::Auto => tr!(
+                    "Always stay on the fastest access point and saved network in range. Every switch is measured and rolled back if it is not faster.",
+                    "Luôn dùng AP và mạng đã lưu nhanh nhất trong vùng phủ sóng. Mỗi lần chuyển đều được đo và hoàn tác nếu không nhanh hơn."
                 ),
             };
             p.paragraph(
-                &explain,
+                explain,
                 R::new(
                     r.x + p.d(22.0),
                     r.y + p.d(108.0),
@@ -3134,20 +3414,35 @@ impl App {
                 top,
                 &[
                     (
-                        "Include other saved networks",
-                        "Also consider saved Wi-Fi with a different name, such as a second router.",
+                        tr!("Switch between saved networks", "Chuyển giữa các mạng đã lưu"),
+                        tr!(
+                            "Also move to other saved Wi-Fi names, such as a second router. Phone hotspots are skipped.",
+                            "Chuyển cả sang Wi-Fi đã lưu có tên khác, như router thứ hai. Bỏ qua điểm phát từ điện thoại."
+                        ),
                         s.settings.other_networks,
                         Action::Other,
                     ),
                     (
-                        "Pause while a VPN is active",
-                        "Switching drops VPN tunnels, so NetPilot waits.",
+                        tr!(
+                            "Pause while a VPN carries all traffic",
+                            "Tạm dừng khi VPN chuyển toàn bộ lưu lượng"
+                        ),
+                        tr!(
+                            "Only full-tunnel VPNs pause switching. Tailscale, ZeroTier and split tunnels do not.",
+                            "Chỉ VPN full-tunnel mới tạm dừng việc chuyển. Tailscale, ZeroTier và split tunnel thì không."
+                        ),
                         s.settings.respect_vpn,
                         Action::RespectVpn,
                     ),
                     (
-                        "Pause during calls and uploads",
-                        "Wait while sustained two-way traffic is flowing.",
+                        tr!(
+                            "Pause during calls and uploads",
+                            "Tạm dừng khi đang gọi hoặc tải lên"
+                        ),
+                        tr!(
+                            "Wait while sustained two-way traffic is flowing.",
+                            "Chờ khi đang có lưu lượng hai chiều kéo dài."
+                        ),
                         s.settings.respect_calls,
                         Action::RespectCalls,
                     ),
@@ -3161,13 +3456,13 @@ impl App {
         self.section_title(
             p,
             R::new(r.x + p.d(22.0), r.y + p.d(18.0), r.w - p.d(44.0), 0.0),
-            "General",
+            tr!("General", "Chung"),
             "",
         );
         let start = if cfg!(windows) {
-            "Start with Windows"
+            tr!("Start with Windows", "Khởi động cùng Windows")
         } else {
-            "Open at login"
+            tr!("Open at login", "Mở khi đăng nhập")
         };
         toggle_rows(
             self,
@@ -3176,19 +3471,28 @@ impl App {
             &[
                 (
                     start,
-                    "Start quietly in the notification area when you sign in.",
+                    tr!(
+                        "Start quietly in the notification area when you sign in.",
+                        "Chạy ngầm trong khay hệ thống khi bạn đăng nhập."
+                    ),
                     self.autostart,
                     Action::Startup,
                 ),
                 (
-                    "Keep running when closed",
-                    "Closing the window leaves NetPilot monitoring in the tray.",
+                    tr!("Keep running when closed", "Tiếp tục chạy khi đóng cửa sổ"),
+                    tr!(
+                        "Closing the window leaves NetPilot monitoring in the tray.",
+                        "Khi đóng cửa sổ, NetPilot vẫn theo dõi từ khay hệ thống."
+                    ),
                     s.settings.close_to_tray,
                     Action::Tray,
                 ),
                 (
-                    "Notifications",
-                    "Tell me about faster access points, problems and updates.",
+                    tr!("Notifications", "Thông báo"),
+                    tr!(
+                        "Tell me about faster access points, problems and updates.",
+                        "Báo cho tôi về AP nhanh hơn, sự cố và bản cập nhật."
+                    ),
                     s.settings.notifications,
                     Action::Notifications,
                 ),
@@ -3214,51 +3518,25 @@ impl App {
             null_mut(),
             DI_NORMAL,
         );
-        p.label(
-            &format!("NetPilot {}", updates::CURRENT),
-            R::new(
-                r.x + p.d(70.0),
-                r.y + p.d(26.0),
-                r.w - p.d(320.0),
-                p.d(26.0),
-            ),
-            self.fonts.body_bold,
-            TEXT,
-        );
-        let status = self.controller.update_status();
-        let status = if status.is_empty() {
-            "Checks GitHub Releases every few hours."
-        } else {
-            status
-        };
-        p.label(
-            status,
-            R::new(
-                r.x + p.d(70.0),
-                r.y + p.d(52.0),
-                r.w - p.d(320.0),
-                p.d(22.0),
-            ),
-            self.fonts.small,
-            MUTED,
-        );
         let bh = p.d(40.0);
         let by = r.y + (r.h - bh) / 2.0;
         let mut right = r.right() - p.d(22.0);
         if self.controller.installing() {
-            let w = self.button_width(p, "Installing…", None);
+            let label = tr!("Installing…", "Đang cài đặt…");
+            let w = self.button_width(p, label, None);
             self.button(
                 p,
                 z,
                 R::new(right - w, by, w, bh),
-                "Installing…",
+                label,
                 None,
                 Style::Primary,
                 None,
                 true,
             );
+            right -= w;
         } else if let Some(u) = self.controller.update() {
-            let label = format!("Install {}", u.version);
+            let label = format!("{} {}", tr!("Install", "Cài đặt"), u.version);
             let w = self.button_width(p, &label, Some(I_DOWN));
             self.button(
                 p,
@@ -3271,23 +3549,25 @@ impl App {
                 true,
             );
             right -= w + p.d(10.0);
-            let w = self.button_width(p, "What's new", None);
+            let label = tr!("What's new", "Có gì mới");
+            let w = self.button_width(p, label, None);
             self.button(
                 p,
                 z,
                 R::new(right - w, by, w, bh),
-                "What's new",
+                label,
                 None,
                 Style::Secondary,
                 Some(Hit::Act(Action::Release)),
                 true,
             );
+            right -= w;
         } else {
             let checking = self.controller.checking_update();
             let label = if checking {
-                "Checking…"
+                tr!("Checking…", "Đang kiểm tra…")
             } else {
-                "Check for updates"
+                tr!("Check for updates", "Kiểm tra cập nhật")
             };
             let w = self.button_width(p, label, Some(I_SYNC));
             self.button(
@@ -3300,14 +3580,40 @@ impl App {
                 (!checking).then_some(Hit::Act(Action::Update)),
                 true,
             );
+            right -= w;
         }
+        let text_w = (right - r.x - p.d(86.0)).max(p.d(120.0));
+        p.label(
+            &format!("NetPilot {}", updates::CURRENT),
+            R::new(r.x + p.d(70.0), r.y + p.d(26.0), text_w, p.d(26.0)),
+            self.fonts.body_bold,
+            TEXT,
+        );
+        let status = self.controller.update_status();
+        let status = if status.is_empty() {
+            tr!(
+                "Checks GitHub Releases every few hours.",
+                "Kiểm tra GitHub Releases vài giờ một lần."
+            )
+        } else {
+            status
+        };
+        p.label(
+            status,
+            R::new(r.x + p.d(70.0), r.y + p.d(52.0), text_w, p.d(22.0)),
+            self.fonts.small,
+            MUTED,
+        );
         y = r.bottom() + gap;
 
         // About.
         let r = R::new(area.x, y, area.w, p.d(84.0));
         self.card(p, r);
         p.label(
-            "Open source under the MIT license",
+            tr!(
+                "Open source under the MIT license",
+                "Mã nguồn mở theo giấy phép MIT"
+            ),
             R::new(
                 r.x + p.d(22.0),
                 r.y + p.d(18.0),
@@ -3318,7 +3624,10 @@ impl App {
             TEXT,
         );
         p.label(
-            "No account, no telemetry. Settings and history stay on this computer.",
+            tr!(
+                "No account, no telemetry. Settings and history stay on this computer.",
+                "Không cần tài khoản, không thu thập dữ liệu. Cài đặt và lịch sử chỉ lưu trên máy này."
+            ),
             R::new(
                 r.x + p.d(22.0),
                 r.y + p.d(44.0),
@@ -3355,17 +3664,22 @@ fn can_pilot(s: &Snapshot) -> bool {
         && (s.suggestion.is_some() || s.ranked.iter().any(|c| c.eligible))
 }
 
+/// A hand-picked switch only needs a Wi-Fi link and no other task running.
+fn can_join(s: &Snapshot) -> bool {
+    crate::sys::can_switch() && s.task.is_none() && s.link.is_some()
+}
+
 fn network_name(s: &Snapshot) -> String {
     s.link
         .as_ref()
         .map(|l| ap_name(&l.ssid).to_string())
         .or_else(|| s.primary().map(|a| a.name.clone()))
-        .unwrap_or_else(|| "No connection".into())
+        .unwrap_or_else(|| tr!("No connection", "Không có kết nối").into())
 }
 
 fn ap_name(ssid: &str) -> &str {
     if ssid.is_empty() {
-        "Hidden network"
+        tr!("Hidden network", "Mạng ẩn")
     } else {
         ssid
     }
@@ -3403,10 +3717,10 @@ fn score_gradient(v: f64) -> (u32, u32) {
 
 fn quality_word(v: f64) -> &'static str {
     match v {
-        v if v >= 85.0 => "Excellent",
-        v if v >= 70.0 => "Good",
-        v if v >= 50.0 => "Fair",
-        _ => "Poor",
+        v if v >= 85.0 => tr!("Excellent", "Rất tốt"),
+        v if v >= 70.0 => tr!("Good", "Tốt"),
+        v if v >= 50.0 => tr!("Fair", "Khá"),
+        _ => tr!("Poor", "Kém"),
     }
 }
 
@@ -3476,9 +3790,9 @@ fn join(list: &[std::net::IpAddr]) -> String {
 
 fn duration(seconds: u64) -> String {
     match seconds {
-        0..=89 => format!("{seconds} s"),
-        90..=5399 => format!("{} min", (seconds + 30) / 60),
-        _ => format!("{} h", (seconds + 1800) / 3600),
+        0..=89 => format!("{seconds} {}", tr!("s", "giây")),
+        90..=5399 => format!("{} {}", (seconds + 30) / 60, tr!("min", "phút")),
+        _ => format!("{} {}", (seconds + 1800) / 3600, tr!("h", "giờ")),
     }
 }
 
@@ -3488,11 +3802,11 @@ fn ago(at: u64) -> String {
     }
     let seconds = crate::util::now().saturating_sub(at);
     match seconds {
-        0..=44 => "just now".into(),
-        45..=3599 => format!("{} min ago", (seconds + 30) / 60),
-        3600..=86_399 => format!("{} h ago", seconds / 3600),
-        86_400..=172_799 => "yesterday".into(),
-        _ => format!("{} days ago", seconds / 86_400),
+        0..=44 => tr!("just now", "vừa xong").into(),
+        45..=3599 => format!("{} {}", (seconds + 30) / 60, tr!("min ago", "phút trước")),
+        3600..=86_399 => format!("{} {}", seconds / 3600, tr!("h ago", "giờ trước")),
+        86_400..=172_799 => tr!("yesterday", "hôm qua").into(),
+        _ => format!("{} {}", seconds / 86_400, tr!("days ago", "ngày trước")),
     }
 }
 
@@ -3662,7 +3976,7 @@ unsafe extern "system" fn procedure(window: HWND, msg: u32, w: WPARAM, l: LPARAM
                     VK_RETURN if app.modal.is_some() => app.activate(Hit::ModalOk),
                     VK_TAB if ctrl => {
                         let shift = GetKeyState(0x10) < 0;
-                        let n = TABS.len();
+                        let n = CAPTURE_NAMES.len();
                         app.go((app.controller.tab + if shift { n - 1 } else { 1 }) % n);
                     }
                     k @ 0x31..=0x36 if ctrl => app.go((k - 0x31) as usize),
@@ -3801,7 +4115,18 @@ pub fn run(hidden: bool, smoke: bool) -> Result<(), String> {
                 app.update_animation();
             }
         });
-        SetTimer(window, POLL_TIMER, if smoke { 300 } else { 500 }, None);
+        SetTimer(
+            window,
+            POLL_TIMER,
+            if smoke {
+                300
+            } else if visible {
+                POLL_VISIBLE_MS
+            } else {
+                POLL_HIDDEN_MS
+            },
+            None,
+        );
         let mut message: MSG = mem::zeroed();
         loop {
             match GetMessageW(&mut message, null_mut(), 0, 0) {

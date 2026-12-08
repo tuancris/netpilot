@@ -1,11 +1,13 @@
 //! Made-up network data for screenshots and UI work (`NETPILOT_DEMO=1`).
-//! Nothing here comes from the machine the app runs on.
+//! Nothing here comes from the machine the app runs on. Text follows the
+//! interface language.
 
 use std::net::{IpAddr, Ipv4Addr};
 
 use crate::{
     diagnose::{Finding, Level},
     engine::{Point, Snapshot, Trial},
+    i18n::tr,
     model::{Adapter, Band, Bss, Kind, Link, Mac, Phy},
     pilot::Candidate,
     score::{Prediction, Score},
@@ -43,9 +45,16 @@ fn ap(ssid: &str, last: u8, rssi: i32, mhz: u32, phy: Phy, score: f64, current: 
         },
         current,
         eligible: !current && ssid == "Studio",
-        why_not: (ssid != "Studio").then(|| "Not a saved network".into()),
+        joinable: !current && ssid == "Studio",
+        hotspot: false,
+        measured: current,
+        why_not: (ssid != "Studio").then(|| not_saved().into()),
         reasons: Vec::new(),
     }
+}
+
+fn not_saved() -> &'static str {
+    tr!("Not a saved network", "Chưa lưu mật khẩu mạng này")
 }
 
 pub fn snapshot() -> Snapshot {
@@ -72,7 +81,7 @@ pub fn snapshot() -> Snapshot {
         ap("Studio", 0x2d, -63, 2412, Phy::N, 58.0, false),
         ap("Cafe Corner", 0x3e, -77, 2462, Phy::N, 27.0, false),
     ];
-    ranked[4].why_not = Some("Not a saved network".into());
+    ranked[4].why_not = Some(not_saved().into());
     Snapshot {
         version: 1,
         link: Some(Link {
@@ -142,21 +151,37 @@ pub fn snapshot() -> Snapshot {
         findings: vec![
             Finding {
                 level: Level::Good,
-                title: "Your connection looks healthy".into(),
-                evidence: "Gateway 1.8 ms, Internet 17 ms, no probe loss over the last 10 minutes."
-                    .into(),
-                advice: "Nothing to do.".into(),
+                title: tr!("Connection looks healthy", "Kết nối ổn định").into(),
+                evidence: tr!(
+                    "Gateway 1.8 ms, Internet 17 ms, no probe loss over the last 10 minutes.",
+                    "Gateway 1.8 ms, Internet 17 ms, không mất gói nào trong 10 phút qua."
+                )
+                .into(),
+                // Healthy findings carry no advice.
+                advice: String::new(),
                 confidence: 92,
             },
             Finding {
                 level: Level::Info,
-                title: "The 2.4 GHz channel is busy".into(),
-                evidence: "Access points on channel 6 report 58% airtime in use.".into(),
-                advice: "Stay on 5 GHz when you can. It has more room and fewer neighbours.".into(),
+                title: tr!("The 2.4 GHz channel is busy", "Kênh 2.4 GHz đang đông").into(),
+                evidence: tr!(
+                    "Access points on channel 6 report 58% airtime in use.",
+                    "Các AP trên kênh 6 báo 58% thời gian phát sóng đang bị chiếm."
+                )
+                .into(),
+                advice: tr!(
+                    "Stay on 5 GHz when you can. It has more room and fewer neighbours.",
+                    "Hãy dùng 5 GHz khi có thể. Băng tần này rộng hơn và ít mạng lân cận hơn."
+                )
+                .into(),
                 confidence: 70,
             },
         ],
-        pilot: "Watching · you are on the best access point".into(),
+        pilot: tr!(
+            "Watching · you are on the best access point",
+            "Đang theo dõi · bạn đang dùng AP tốt nhất"
+        )
+        .into(),
         trials: vec![
             Trial {
                 ssid: "Studio".into(),
@@ -219,28 +244,44 @@ pub fn snapshot() -> Snapshot {
             Event {
                 at: now - 3_600 * 5,
                 kind: EventKind::SpeedTest,
-                text: "Speed test on Studio: 587 Mbit/s down, 212 Mbit/s up".into(),
+                text: tr!(
+                    "Speed test on Studio: 587 Mbit/s down, 212 Mbit/s up",
+                    "Đo tốc độ trên Studio: tải xuống 587 Mbit/s, tải lên 212 Mbit/s"
+                )
+                .into(),
                 before: None,
                 after: None,
             },
             Event {
                 at: now - 3_600,
                 kind: EventKind::FindFastest,
-                text: "Find fastest picked the 5 GHz access point (612 Mbit/s)".into(),
+                text: tr!(
+                    "Find fastest picked the 5 GHz access point (612 Mbit/s)",
+                    "Tìm AP nhanh nhất đã chọn AP 5 GHz (612 Mbit/s)"
+                )
+                .into(),
                 before: Some(142.0),
                 after: Some(612.0),
             },
             Event {
                 at: now - 1_800,
                 kind: EventKind::Switched,
-                text: "Moved from 2.4 GHz to 5 GHz on Studio".into(),
+                text: tr!(
+                    "Moved from 2.4 GHz to 5 GHz on Studio",
+                    "Đã chuyển từ 2.4 GHz sang 5 GHz trên Studio"
+                )
+                .into(),
                 before: Some(74.0),
                 after: Some(94.0),
             },
             Event {
                 at: now - 420,
                 kind: EventKind::SpeedTest,
-                text: "Speed test on Studio: 624 Mbit/s down, 231 Mbit/s up".into(),
+                text: tr!(
+                    "Speed test on Studio: 624 Mbit/s down, 231 Mbit/s up",
+                    "Đo tốc độ trên Studio: tải xuống 624 Mbit/s, tải lên 231 Mbit/s"
+                )
+                .into(),
                 before: None,
                 after: None,
             },
